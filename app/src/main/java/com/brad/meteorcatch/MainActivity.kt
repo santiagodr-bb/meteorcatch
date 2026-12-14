@@ -610,7 +610,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             styleButton(this, false)
             setOnClickListener {
                 prefs.maskRects = emptyList()
-                overlay.rects = mutableListOf()
+                this@MainActivity.overlay.rects = mutableListOf()
                 detector?.let { d -> d.mask = buildMask(d) }
             }
         })
