@@ -1,0 +1,278 @@
+package com.brad.meteorcatch
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
+import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.provider.MediaStore
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+/**
+ * Encodes the camera feed to H.264 all the time, but only keeps the last few seconds in memory.
+ * When [trigger] is called, it waits for the post-trigger seconds, then writes the buffered
+ * packets (from just before the trigger to just after) to an MP4 in Movies/MeteorCatch and
+ * saves the brightest moment as a JPEG in Pictures/MeteorCatch. Everything else is discarded.
+ */
+class ClipRecorder(
+    private val ctx: Context,
+    width: Int,
+    height: Int,
+    fps: Int,
+    private val orientationHint: Int,
+    private val listener: Listener
+) {
+    interface Listener {
+        fun onClipSaved(e: EventLog.Event)
+        fun onRecorderError(msg: String)
+    }
+
+    private class Packet(val data: ByteArray, val ptsUs: Long, val key: Boolean)
+
+    private class Pending(
+        val kind: String,
+        val wallTime: Long,
+        val firstUs: Long,
+        var startUs: Long,
+        var endUs: Long,
+        var bestUs: Long,
+        var bestScore: Float
+    )
+
+    private val thread = HandlerThread("encoder").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val saver = Executors.newSingleThreadExecutor()
+    private val codec: MediaCodec = MediaCodec.createEncoderByType(MIME)
+    val inputSurface: Surface
+
+    // Only touched on the encoder thread.
+    private var outFormat: MediaFormat? = null
+    private val ring = ArrayDeque<Packet>()
+    private var pending: Pending? = null
+    private var lastPtsUs = 0L
+    private var released = false
+
+    @Volatile var preUs = 3_000_000L
+    @Volatile var postUs = 4_000_000L
+    @Volatile var sessionId = 0L
+
+    init {
+        val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, if (width >= 1920) 16_000_000 else 8_000_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+        codec.setCallback(object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {}
+
+            override fun onOutputBufferAvailable(codec: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                if (released) return
+                try {
+                    val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    if (!isConfig && info.size > 0) {
+                        val buf = codec.getOutputBuffer(index)
+                        if (buf != null) {
+                            val data = ByteArray(info.size)
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            buf.get(data)
+                            onPacket(Packet(data, info.presentationTimeUs,
+                                info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0))
+                        }
+                    }
+                    codec.releaseOutputBuffer(index, false)
+                } catch (e: IllegalStateException) {
+                    Log.w(TAG, "output after stop", e)
+                }
+            }
+
+            override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+                listener.onRecorderError("Encoder error: ${e.diagnosticInfo}")
+            }
+
+            override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+                outFormat = format
+            }
+        }, handler)
+        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        inputSurface = codec.createInputSurface()
+        codec.start()
+    }
+
+    /** Called from any thread when the detector fires. Overlapping triggers extend one clip. */
+    fun trigger(kind: String, score: Float) {
+        handler.post {
+            if (released) return@post
+            val now = lastPtsUs
+            val p = pending
+            if (p == null) {
+                pending = Pending(
+                    kind, System.currentTimeMillis(), now,
+                    startUs = now - preUs, endUs = now + postUs,
+                    bestUs = now, bestScore = score
+                )
+            } else {
+                p.endUs = maxOf(p.endUs, minOf(now + postUs, p.firstUs + MAX_CLIP_US))
+                if (score > p.bestScore) { p.bestScore = score; p.bestUs = now }
+            }
+        }
+    }
+
+    /** Save whatever is pending right now (used when disarming or stopping). */
+    fun flush() {
+        handler.post { finish() }
+    }
+
+    fun release() {
+        handler.post {
+            finish()
+            released = true
+            try { codec.stop() } catch (_: Exception) {}
+            try { codec.release() } catch (_: Exception) {}
+            inputSurface.release()
+            ring.clear()
+            thread.quitSafely()
+            saver.shutdown()
+        }
+    }
+
+    private fun onPacket(p: Packet) {
+        lastPtsUs = p.ptsUs
+        ring.addLast(p)
+        val pend = pending
+        if (pend != null) {
+            if (p.ptsUs >= pend.endUs) finish()
+            return
+        }
+        val keepFrom = p.ptsUs - preUs - 2_000_000L
+        while (ring.size > 1 && ring.first().ptsUs < keepFrom) ring.removeFirst()
+    }
+
+    private fun finish() {
+        val pend = pending ?: return
+        pending = null
+        val fmt = outFormat ?: return
+        val list = ring.toList()
+        var startIdx = list.indexOfLast { it.key && it.ptsUs <= pend.startUs }
+        if (startIdx < 0) startIdx = list.indexOfFirst { it.key }
+        if (startIdx < 0) return
+        val clip = list.subList(startIdx, list.size).toList()
+        saver.execute {
+            try {
+                save(clip, fmt, pend)
+            } catch (e: Exception) {
+                Log.e(TAG, "save failed", e)
+                listener.onRecorderError("Could not save clip: ${e.message}")
+            }
+        }
+    }
+
+    private fun save(clip: List<Packet>, fmt: MediaFormat, pend: Pending) {
+        val resolver = ctx.contentResolver
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(pend.wallTime))
+        val name = "${pend.kind}_$stamp"
+
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MeteorCatch")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val videoUri = resolver.insert(
+            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
+        ) ?: throw IllegalStateException("MediaStore insert failed")
+
+        val base = clip.first().ptsUs
+        val lastRel = clip.last().ptsUs - base
+        resolver.openFileDescriptor(videoUri, "rw")!!.use { pfd ->
+            val muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            try {
+                muxer.setOrientationHint(orientationHint)
+                val track = muxer.addTrack(fmt)
+                muxer.start()
+                val info = MediaCodec.BufferInfo()
+                var bb = ByteBuffer.allocateDirect(512 * 1024)
+                for (p in clip) {
+                    if (bb.capacity() < p.data.size) bb = ByteBuffer.allocateDirect(p.data.size)
+                    bb.clear()
+                    bb.put(p.data)
+                    bb.flip()
+                    info.set(0, p.data.size, p.ptsUs - base,
+                        if (p.key) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                    muxer.writeSampleData(track, bb, info)
+                }
+                muxer.stop()
+            } finally {
+                muxer.release()
+            }
+        }
+        values.clear()
+        values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        resolver.update(videoUri, values, null, null)
+
+        val photoUri = try {
+            saveBestFrame(videoUri, (pend.bestUs - base).coerceIn(0L, lastRel), name)
+        } catch (e: Exception) {
+            Log.w(TAG, "best frame failed", e)
+            null
+        }
+
+        val event = EventLog.Event(
+            time = pend.wallTime,
+            session = sessionId,
+            kind = pend.kind,
+            video = videoUri.toString(),
+            photo = photoUri?.toString(),
+            seconds = lastRel / 1_000_000f
+        )
+        EventLog.append(ctx, event)
+        listener.onClipSaved(event)
+    }
+
+    private fun saveBestFrame(videoUri: Uri, timeUs: Long, name: String): Uri? {
+        val r = MediaMetadataRetriever()
+        val bmp: Bitmap? = try {
+            r.setDataSource(ctx, videoUri)
+            r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
+        } finally {
+            r.release()
+        }
+        if (bmp == null) return null
+        val resolver = ctx.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MeteorCatch")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(
+            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values
+        ) ?: return null
+        resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+        bmp.recycle()
+        values.clear()
+        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+        return uri
+    }
+
+    companion object {
+        private const val TAG = "ClipRecorder"
+        private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+        private const val MAX_CLIP_US = 60_000_000L
+    }
+}
