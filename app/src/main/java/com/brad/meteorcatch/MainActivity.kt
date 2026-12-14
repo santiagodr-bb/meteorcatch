@@ -1,0 +1,699 @@
+package com.brad.meteorcatch
+
+import android.Manifest
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.Image
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.roundToInt
+
+class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listener, SurfaceHolder.Callback {
+
+    private lateinit var prefs: Prefs
+    private lateinit var camera: CameraController
+    private var cfg: CameraController.Config? = null
+    private var recorder: ClipRecorder? = null
+    @Volatile private var detector: Detector? = null
+
+    private var surfaceReady = false
+    private var running = false
+    @Volatile private var armed = false
+    @Volatile private var flip = false
+    private var orientationHint = 0
+    private var sessionId = 0L
+    private var savedCount = 0
+    @Volatile private var lastHot = 0
+    @Volatile private var lastUiUpdate = 0L
+    private var batteryPct = 100
+    private var plugged = true
+    private var darkLevel = 0 // 0 normal, 1 red, 2 blackout
+    private var message: String? = null
+    private var messageUntil = 0L
+
+    private val ui = Handler(Looper.getMainLooper())
+
+    // Views
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var overlay: OverlayView
+    private lateinit var redTint: View
+    private lateinit var blackout: View
+    private lateinit var status: TextView
+    private lateinit var buttonColumn: LinearLayout
+    private lateinit var armBtn: Button
+    private lateinit var modeBtn: Button
+    private lateinit var saveBtn: Button
+    private lateinit var maskBtn: Button
+    private lateinit var darkBtn: Button
+    private lateinit var logBtn: Button
+    private lateinit var setBtn: Button
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var settingsBox: LinearLayout
+
+    // ---------------------------------------------------------------- lifecycle
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        prefs = Prefs(this)
+        camera = CameraController(this, this)
+        cfg = try { CameraController.pick(this) } catch (_: Exception) { null }
+
+        buildUi()
+        hideSystemBars()
+
+        surfaceView.holder.addCallback(this)
+        cfg?.let { surfaceView.holder.setFixedSize(it.videoSize.width, it.videoSize.height) }
+        if (cfg == null) showMessage("No usable camera found", 600_000)
+
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+        }
+        applyDarkLevel()
+        refreshButtons()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .addThermalStatusListener(mainExecutor, thermalListener)
+        maybeStart()
+        ui.post(statusTick)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (armed) setArmed(false)
+        stopCamera()
+        try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .removeThermalStatusListener(thermalListener)
+        ui.removeCallbacks(statusTick)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopCamera()
+        camera.shutdown()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) maybeStart()
+            else showMessage("Camera permission is needed to watch the sky", 600_000)
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        surfaceReady = true
+        maybeStart()
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
+        if (armed) setArmed(false)
+        stopCamera()
+    }
+
+    // ---------------------------------------------------------------- camera pipeline
+
+    private fun maybeStart() {
+        if (running || !surfaceReady) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        val c = cfg ?: return
+        orientationHint = computeOrientationHint(c.sensorOrientation)
+        flip = orientationHint == 180
+
+        val rec = try {
+            ClipRecorder(this, c.videoSize.width, c.videoSize.height, prefs.fps, orientationHint, this)
+        } catch (e: Exception) {
+            showMessage("Could not start video encoder: ${e.message}", 15_000)
+            return
+        }
+        rec.preUs = prefs.preSec * 1_000_000L
+        rec.postUs = prefs.postSec * 1_000_000L
+        recorder = rec
+
+        val d = Detector(c.analysisSize.width / 8, c.analysisSize.height / 8)
+        applyDetectorSettings(d)
+        detector = d
+
+        camera.open(c, surfaceView.holder.surface, rec.inputSurface) { requestSettings() }
+        running = true
+        refreshButtons()
+    }
+
+    private fun stopCamera() {
+        if (!running) return
+        running = false
+        armed = false
+        detector = null
+        camera.close()
+        recorder?.release()
+        recorder = null
+        refreshButtons()
+    }
+
+    private fun restartCamera() {
+        val wasArmed = armed
+        stopCamera()
+        maybeStart()
+        if (wasArmed) setArmed(true)
+    }
+
+    private fun requestSettings(): CameraController.RequestSettings {
+        val c = cfg
+        val iso = if (prefs.iso > 0) prefs.iso else c?.defaultIso() ?: 800
+        return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun computeOrientationHint(sensor: Int): Int {
+        val deg = when (windowManager.defaultDisplay.rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        return (sensor - deg + 360) % 360
+    }
+
+    private fun applyDetectorSettings(d: Detector) {
+        d.mode = prefs.mode
+        d.threshold = prefs.threshold()
+        d.minCells = prefs.minCells()
+        d.minAreaFrac = prefs.minAreaFrac()
+        // About 8 cells/s on a 160-cell-wide grid, roughly 4 degrees per second on the main lens.
+        d.minSpeedCellsPerSec = 8f * d.gw / 160f
+        d.mask = buildMask(d)
+    }
+
+    private fun buildMask(d: Detector): BooleanArray {
+        val rects = prefs.maskRects
+        val m = BooleanArray(d.gw * d.gh)
+        if (rects.isEmpty()) return m
+        for (gy in 0 until d.gh) for (gx in 0 until d.gw) {
+            var x = (gx + 0.5f) / d.gw
+            var y = (gy + 0.5f) / d.gh
+            if (flip) { x = 1f - x; y = 1f - y }
+            m[gy * d.gw + gx] = rects.any { it.contains(x, y) }
+        }
+        return m
+    }
+
+    // Analysis thread.
+    override fun onFrame(image: Image) {
+        val d = detector ?: return
+        val plane = image.planes[0]
+        val res = d.process(plane.buffer, plane.rowStride, image.width, image.height, image.timestamp)
+        lastHot = res.hotCells
+        if (res.triggered && armed) {
+            val kind = if (d.mode == Detector.Kind.LIGHTNING) "lightning" else "meteor"
+            recorder?.trigger(kind, res.score)
+            val box = res.box?.let {
+                if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
+                else RectF(it[0], it[1], it[2], it[3])
+            }
+            ui.post { overlay.showDetection(box) }
+        }
+    }
+
+    override fun onCameraError(msg: String) {
+        ui.post { showMessage(msg, 15_000) }
+    }
+
+    override fun onClipSaved(e: EventLog.Event) {
+        ui.post {
+            if (e.session == sessionId) savedCount++
+            showMessage("Saved ${e.kind} clip (${"%.1f".format(e.seconds)} s)", 4_000)
+        }
+    }
+
+    override fun onRecorderError(msg: String) {
+        ui.post { showMessage(msg, 15_000) }
+    }
+
+    // ---------------------------------------------------------------- arming and guards
+
+    private fun setArmed(on: Boolean) {
+        if (on) {
+            if (!running) maybeStart()
+            if (!running) {
+                showMessage("Camera is not running", 6_000)
+                return
+            }
+            sessionId = System.currentTimeMillis()
+            savedCount = 0
+            recorder?.sessionId = sessionId
+            detector?.reset()
+            armed = true
+        } else {
+            armed = false
+            recorder?.flush()
+        }
+        refreshButtons()
+        updateStatus()
+    }
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) {
+            val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level >= 0 && scale > 0) batteryPct = level * 100 / scale
+            plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+            if (armed && !plugged && batteryPct <= prefs.batteryStop) {
+                setArmed(false)
+                showMessage("Stopped at $batteryPct% battery. Clips captured so far are saved.", 600_000)
+            }
+        }
+    }
+
+    private val thermalListener = PowerManager.OnThermalStatusChangedListener { st ->
+        if (st >= PowerManager.THERMAL_STATUS_SEVERE && running) {
+            setArmed(false)
+            stopCamera()
+            showMessage("Stopped: the phone is too hot. Let it cool, then tap ARM.", 600_000)
+        }
+    }
+
+    // ---------------------------------------------------------------- status
+
+    private val statusTick = object : Runnable {
+        override fun run() {
+            updateStatus()
+            ui.postDelayed(this, 500)
+        }
+    }
+
+    private fun showMessage(msg: String, durationMs: Long) {
+        message = msg
+        messageUntil = SystemClock.uptimeMillis() + durationMs
+        updateStatus()
+    }
+
+    private fun updateStatus() {
+        lastUiUpdate = SystemClock.uptimeMillis()
+        val modeName = if (prefs.mode == Detector.Kind.LIGHTNING) "LIGHTNING" else "METEOR"
+        val head = when {
+            armed -> "● ARMED · $modeName"
+            running -> "○ Watching, not armed · $modeName"
+            else -> "○ Camera stopped"
+        }
+        val c = cfg
+        val exposure = if (prefs.nightBoost && c?.manualSensor == true) {
+            val iso = requestSettings().iso
+            "1/${prefs.fps}s · ISO $iso"
+        } else "Auto exposure · ${prefs.fps} fps"
+        val focus = if (prefs.focusInfinity && c?.canFocusInfinity == true) " · focus ∞" else ""
+        val power = if (plugged) "Battery $batteryPct% (charging)" else "Battery $batteryPct%"
+        val sb = StringBuilder()
+        sb.append(head).append('\n')
+        sb.append("Saved: $savedCount · Noise: $lastHot cells · $power").append('\n')
+        sb.append(exposure).append(focus)
+        val m = message
+        if (m != null && SystemClock.uptimeMillis() < messageUntil) sb.append('\n').append(m)
+        status.text = sb.toString()
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    private fun fg(): Int = if (darkLevel > 0) Color.rgb(255, 50, 50) else Color.WHITE
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun buildUi() {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+
+        val frame = AspectFrame(this)
+        cfg?.let { frame.aspect = it.videoSize.width.toFloat() / it.videoSize.height }
+        surfaceView = SurfaceView(this)
+        redTint = View(this).apply { setBackgroundColor(Color.argb(150, 90, 0, 0)) }
+        blackout = View(this).apply { setBackgroundColor(Color.BLACK) }
+        overlay = OverlayView(this).apply {
+            rects = prefs.maskRects.toMutableList()
+            onMaskChanged = { list ->
+                prefs.maskRects = list
+                detector?.let { it.mask = buildMask(it) }
+            }
+        }
+        val match = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        frame.addView(surfaceView, match)
+        frame.addView(redTint, FrameLayout.LayoutParams(match))
+        frame.addView(blackout, FrameLayout.LayoutParams(match))
+        frame.addView(overlay, FrameLayout.LayoutParams(match))
+        root.addView(frame, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
+
+        status = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+        }
+        root.addView(status, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START
+        ).apply { setMargins(dp(12), dp(12), dp(12), dp(12) ) })
+
+        buttonColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        armBtn = addButton("ARM") { setArmed(!armed) }
+        modeBtn = addButton("MODE") {
+            prefs.mode = if (prefs.mode == Detector.Kind.METEOR) Detector.Kind.LIGHTNING else Detector.Kind.METEOR
+            detector?.let { applyDetectorSettings(it); it.reset() }
+            refreshButtons(); updateStatus()
+            if (settingsScroll.visibility == View.VISIBLE) buildSettings()
+        }
+        saveBtn = addButton("SAVE NOW") {
+            if (running) {
+                recorder?.trigger("manual", 0f)
+                showMessage("Saving a manual clip...", 4_000)
+            }
+        }
+        maskBtn = addButton("MASK") {
+            overlay.editing = !overlay.editing
+            refreshButtons()
+        }
+        darkBtn = addButton("RED") {
+            darkLevel = (darkLevel + 1) % 3
+            applyDarkLevel()
+        }
+        logBtn = addButton("LOG") { startActivity(Intent(this, LogActivity::class.java)) }
+        setBtn = addButton("SETTINGS") {
+            if (settingsScroll.visibility == View.VISIBLE) settingsScroll.visibility = View.GONE
+            else { buildSettings(); settingsScroll.visibility = View.VISIBLE }
+        }
+        root.addView(buttonColumn, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL
+        ).apply { setMargins(dp(8), dp(8), dp(12), dp(8)) })
+
+        settingsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(16))
+        }
+        settingsScroll = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(235, 12, 12, 16))
+            addView(settingsBox)
+            visibility = View.GONE
+        }
+        root.addView(settingsScroll, FrameLayout.LayoutParams(
+            dp(380), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END
+        ).apply { rightMargin = dp(130) })
+
+        setContentView(root)
+    }
+
+    private fun addButton(text: String, onClick: () -> Unit): Button {
+        val b = Button(this).apply {
+            this.text = text
+            textSize = 12f
+            isAllCaps = false
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { onClick() }
+        }
+        buttonColumn.addView(b, LinearLayout.LayoutParams(dp(112), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
+        return b
+    }
+
+    private fun styleButton(b: Button, active: Boolean) {
+        val color = fg()
+        b.setTextColor(if (active && darkLevel == 0) Color.BLACK else color)
+        b.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(
+                when {
+                    active && darkLevel == 0 -> Color.rgb(80, 255, 140)
+                    active -> Color.argb(200, 90, 0, 0)
+                    else -> Color.argb(150, 0, 0, 0)
+                }
+            )
+            setStroke(dp(1), if (darkLevel > 0) Color.rgb(120, 0, 0) else Color.argb(120, 255, 255, 255))
+        }
+    }
+
+    private fun refreshButtons() {
+        if (!::armBtn.isInitialized) return
+        armBtn.text = if (armed) "STOP" else "ARM"
+        modeBtn.text = if (prefs.mode == Detector.Kind.LIGHTNING) "Mode: Lightning" else "Mode: Meteor"
+        saveBtn.text = "Save now"
+        maskBtn.text = if (overlay.editing) "Mask: done" else "Mask"
+        darkBtn.text = when (darkLevel) { 1 -> "Red mode"; 2 -> "Screen dark"; else -> "Normal view" }
+        logBtn.text = "Log"
+        setBtn.text = "Settings"
+        styleButton(armBtn, armed)
+        styleButton(modeBtn, false)
+        styleButton(saveBtn, false)
+        styleButton(maskBtn, overlay.editing)
+        styleButton(darkBtn, false)
+        styleButton(logBtn, false)
+        styleButton(setBtn, false)
+    }
+
+    private fun applyDarkLevel() {
+        redTint.visibility = if (darkLevel == 1) View.VISIBLE else View.GONE
+        blackout.visibility = if (darkLevel == 2) View.VISIBLE else View.GONE
+        overlay.redMode = darkLevel > 0
+        status.setTextColor(fg())
+        val lp = window.attributes
+        lp.screenBrightness = if (darkLevel > 0) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        window.attributes = lp
+        refreshButtons()
+        if (settingsScroll.visibility == View.VISIBLE) buildSettings()
+    }
+
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_FULLSCREEN
+                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY)
+        }
+    }
+
+    // ---------------------------------------------------------------- settings panel
+
+    private fun buildSettings() {
+        val box = settingsBox
+        box.removeAllViews()
+        val c = cfg
+
+        box.addView(heading("Settings"))
+
+        box.addView(note("Sensitivity: set it as high as you can while the Noise number stays near 0 to 2."))
+        box.addView(slider(1, 100, prefs.sensitivity, { "Sensitivity: $it" }) {
+            prefs.sensitivity = it
+            detector?.let { d -> applyDetectorSettings(d) }
+        })
+
+        val sizeTitle: (Int) -> String = if (prefs.mode == Detector.Kind.LIGHTNING) {
+            { v -> "Smallest flash: ${((0.02f + v / 100f * 0.48f) * 100).roundToInt()}% of sky" }
+        } else {
+            { v -> "Smallest streak: ${1 + v / 10} cells" }
+        }
+        box.addView(slider(1, 100, prefs.minSize, sizeTitle) {
+            prefs.minSize = it
+            detector?.let { d -> applyDetectorSettings(d) }
+        })
+
+        box.addView(slider(1, 10, prefs.preSec, { "Keep before trigger: $it s" }) {
+            prefs.preSec = it
+            recorder?.preUs = it * 1_000_000L
+        })
+        box.addView(slider(1, 15, prefs.postSec, { "Keep after trigger: $it s" }) {
+            prefs.postSec = it
+            recorder?.postUs = it * 1_000_000L
+        })
+
+        box.addView(heading("Camera"))
+        box.addView(note("Lower frame rates expose each frame longer, so fainter meteors show up."))
+        val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (f in intArrayOf(15, 24, 30)) {
+            val b = Button(this).apply {
+                text = "$f fps"
+                isAllCaps = false
+                textSize = 12f
+                setOnClickListener {
+                    if (prefs.fps != f) {
+                        prefs.fps = f
+                        restartCamera()
+                        buildSettings()
+                    }
+                }
+            }
+            styleButton(b, prefs.fps == f)
+            fpsRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            })
+        }
+        box.addView(fpsRow)
+
+        if (c?.manualSensor == true) {
+            box.addView(toggle("Night boost (manual exposure)", prefs.nightBoost) {
+                prefs.nightBoost = it
+                camera.applySettings(requestSettings())
+                detector?.reset()
+                buildSettings()
+            })
+            val range = c.isoRange
+            if (prefs.nightBoost && range != null) {
+                val lo = ln(range.lower.toDouble())
+                val hi = ln(range.upper.toDouble())
+                fun toIso(p: Int) = exp(lo + (hi - lo) * p / 100.0).roundToInt()
+                fun toPos(iso: Int) = ((ln(iso.toDouble()) - lo) / (hi - lo) * 100).roundToInt().coerceIn(0, 100)
+                val current = requestSettings().iso
+                box.addView(slider(0, 100, toPos(current), { "ISO ${toIso(it)}" }) {
+                    prefs.iso = toIso(it)
+                    camera.applySettings(requestSettings())
+                    detector?.reset()
+                })
+            }
+        } else {
+            box.addView(note("This camera does not allow manual exposure, so auto exposure is used."))
+        }
+
+        if (c?.canFocusInfinity == true) {
+            box.addView(toggle("Lock focus at infinity", prefs.focusInfinity) {
+                prefs.focusInfinity = it
+                camera.applySettings(requestSettings())
+            })
+        }
+
+        box.addView(heading("Power"))
+        box.addView(slider(5, 50, prefs.batteryStop, { "Stop at battery: $it%" }) { prefs.batteryStop = it })
+
+        box.addView(heading("Mask"))
+        box.addView(Button(this).apply {
+            text = "Clear all mask boxes"
+            isAllCaps = false
+            styleButton(this, false)
+            setOnClickListener {
+                prefs.maskRects = emptyList()
+                overlay.rects = mutableListOf()
+                detector?.let { d -> d.mask = buildMask(d) }
+            }
+        })
+
+        box.addView(Button(this).apply {
+            text = "Close"
+            isAllCaps = false
+            styleButton(this, true)
+            setOnClickListener { settingsScroll.visibility = View.GONE }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(16)
+        })
+    }
+
+    private fun heading(t: String) = TextView(this).apply {
+        text = t
+        textSize = 17f
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(fg())
+        setPadding(0, dp(14), 0, dp(4))
+    }
+
+    private fun note(t: String) = TextView(this).apply {
+        text = t
+        textSize = 12f
+        setTextColor(if (darkLevel > 0) Color.rgb(170, 30, 30) else Color.rgb(170, 170, 180))
+        setPadding(0, dp(2), 0, dp(4))
+    }
+
+    private fun slider(min: Int, max: Int, value: Int, title: (Int) -> String, onChange: (Int) -> Unit): View {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(6)) }
+        val label = TextView(this).apply { textSize = 14f; setTextColor(fg()); text = title(value) }
+        val bar = SeekBar(this).apply {
+            this.min = min
+            this.max = max
+            progress = value.coerceIn(min, max)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, p: Int, fromUser: Boolean) {
+                    label.text = title(p)
+                    if (fromUser) onChange(p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+        }
+        wrap.addView(label)
+        wrap.addView(bar)
+        return wrap
+    }
+
+    @Suppress("UseSwitchCompatOrMaterialCode")
+    private fun toggle(t: String, value: Boolean, onChange: (Boolean) -> Unit): View {
+        return Switch(this).apply {
+            text = t
+            textSize = 14f
+            setTextColor(fg())
+            isChecked = value
+            setPadding(0, dp(8), 0, dp(8))
+            setOnCheckedChangeListener { _, on -> onChange(on) }
+        }
+    }
+
+    companion object {
+        private const val REQ_CAMERA = 1
+    }
+}
+
+/** Keeps the preview at the camera's aspect ratio, centered and as large as fits. */
+class AspectFrame(ctx: Context) : FrameLayout(ctx) {
+    var aspect = 16f / 9f
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = MeasureSpec.getSize(widthMeasureSpec)
+        val h = MeasureSpec.getSize(heightMeasureSpec)
+        var mw = w
+        var mh = (w / aspect).toInt()
+        if (mh > h) {
+            mh = h
+            mw = (h * aspect).toInt()
+        }
+        super.onMeasure(
+            MeasureSpec.makeMeasureSpec(mw, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(mh, MeasureSpec.EXACTLY)
+        )
+    }
+}

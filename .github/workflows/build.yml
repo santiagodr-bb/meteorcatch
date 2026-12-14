@@ -1,0 +1,63 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      # First run only: make the signing key and save it to the repo so every later
+      # build is signed the same way and installs as an update.
+      - name: Create signing key if missing
+        run: |
+          if [ ! -f keystore/meteorcatch.jks ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/meteorcatch.jks -storetype JKS \
+              -alias meteorcatch -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass meteorcatch -keypass meteorcatch -dname "CN=MeteorCatch"
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add keystore/meteorcatch.jks
+            git commit -m "Add sideload signing key"
+            git push
+          fi
+
+      - name: Build
+        run: gradle --no-daemon assembleRelease
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk MeteorCatch.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeteorCatch-apk
+          path: MeteorCatch.apk
+
+      # Publish to a "latest" release so the APK can be downloaded straight to the phone.
+      - name: Publish latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest MeteorCatch.apk \
+            --title "MeteorCatch build ${{ github.run_number }}" \
+            --notes "Open this page on your Pixel, tap MeteorCatch.apk, then install it."
