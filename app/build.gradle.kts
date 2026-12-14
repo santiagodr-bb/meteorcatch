@@ -15,24 +15,26 @@ android {
         versionName = "1.0." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
     }
 
-    // One fixed key so each new build installs as an update over the last one.
-    // This is a personal sideload key, not a Play Store key.
+    // The signing key comes from GitHub secrets at build time and is never stored in the repo.
+    // Without it (a local build), the release falls back to the debug key.
+    val keystorePath: String? = System.getenv("SIGNING_KEYSTORE_PATH")
     signingConfigs {
-        create("sideload") {
-            storeFile = rootProject.file("keystore/meteorcatch.jks")
-            storePassword = "meteorcatch"
-            keyAlias = "meteorcatch"
-            keyPassword = "meteorcatch"
+        if (keystorePath != null) {
+            create("sideload") {
+                storeFile = file(keystorePath)
+                storeType = "pkcs12"
+                storePassword = System.getenv("SIGNING_PASSWORD")
+                keyAlias = "meteorcatch"
+                keyPassword = System.getenv("SIGNING_PASSWORD")
+            }
         }
     }
 
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("sideload")
-        }
-        getByName("debug") {
-            signingConfig = signingConfigs.getByName("sideload")
+            signingConfig = if (keystorePath != null) signingConfigs.getByName("sideload")
+            else signingConfigs.getByName("debug")
         }
     }
 

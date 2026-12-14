@@ -44,4 +44,5 @@ gets too hot. Clips already captured are kept.
 Every push to `main` builds the APK on GitHub Actions and publishes it to the **latest** release.
 On the phone, open the repo's Releases page, download `MeteorCatch.apk`, and install it
 (Android will ask you to allow installs from your browser the first time).
-All builds use the same signing key, so new versions install over old ones.
+All builds use the same signing key, so new versions install over old ones. The key lives only in
+the repo's GitHub Actions secrets (`SIGNING_KEYSTORE_B64` and `SIGNING_PASSWORD`), never in the code.

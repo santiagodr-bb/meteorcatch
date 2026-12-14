@@ -23,23 +23,15 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      # First run only: make the signing key and save it to the repo so every later
-      # build is signed the same way and installs as an update.
-      - name: Create signing key if missing
-        run: |
-          if [ ! -f keystore/meteorcatch.jks ]; then
-            mkdir -p keystore
-            keytool -genkeypair -keystore keystore/meteorcatch.jks -storetype JKS \
-              -alias meteorcatch -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass meteorcatch -keypass meteorcatch -dname "CN=MeteorCatch"
-            git config user.name "github-actions"
-            git config user.email "github-actions@users.noreply.github.com"
-            git add keystore/meteorcatch.jks
-            git commit -m "Add sideload signing key"
-            git push
-          fi
+      - name: Restore signing key from secrets
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/meteorcatch.p12"
 
       - name: Build
+        env:
+          SIGNING_KEYSTORE_PATH: ${{ runner.temp }}/meteorcatch.p12
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: gradle --no-daemon assembleRelease
 
       - name: Rename APK
