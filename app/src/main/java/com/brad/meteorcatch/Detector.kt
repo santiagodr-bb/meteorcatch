@@ -165,17 +165,24 @@ class Detector(val gw: Int, val gh: Int) {
         }
         while (trackX.size > 8) { trackX.removeAt(0); trackY.removeAt(0); trackT.removeAt(0) }
 
+        // Motion only counts at short exposures (1/15 s and faster). At longer exposures a meteor
+        // already shows as a streak inside one frame, and random noise specks can fake a moving dot.
+        // The dot must be seen at least 4 times, always moving forward along one straight line.
         var moving = false
-        if (trackX.size >= 3) {
+        if (frameNs <= 85_000_000L && trackX.size >= 4) {
             val last = trackX.size - 1
             val dt = (trackT[last] - trackT[0]) / 1e9f
-            val disp = dist(trackX[0], trackY[0], trackX[last], trackY[last])
-            if (dt > 0f && disp >= minStreak / 2f && disp / dt >= minSpeed) {
-                val ax = trackX[1] - trackX[0]; val ay = trackY[1] - trackY[0]
-                val bx = trackX[last] - trackX[last - 1]; val by = trackY[last] - trackY[last - 1]
-                val na = sqrt(ax * ax + ay * ay); val nb = sqrt(bx * bx + by * by)
-                // Steady direction: first and latest steps point roughly the same way.
-                moving = na < 0.3f || nb < 0.3f || (ax * bx + ay * by) / (na * nb) > 0.5f
+            var ux = trackX[last] - trackX[0]
+            var uy = trackY[last] - trackY[0]
+            val disp = sqrt(ux * ux + uy * uy)
+            if (dt > 0f && disp >= minStreak && disp / dt >= minSpeed) {
+                ux /= disp; uy /= disp
+                val tol = max(3f, 0.1f * disp)
+                moving = true
+                for (j in 0..last) {
+                    if (j > 0 && (trackX[j] - trackX[j - 1]) * ux + (trackY[j] - trackY[j - 1]) * uy <= 0f) moving = false
+                    if (abs((trackX[j] - trackX[0]) * uy - (trackY[j] - trackY[0]) * ux) > tol) moving = false
+                }
             }
         }
 
