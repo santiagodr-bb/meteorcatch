@@ -50,7 +50,9 @@ class ClipRecorder(
         var endUs: Long,
         var bestUs: Long,
         var bestScore: Float,
-        var info: String
+        var info: String,
+        /** Photo made from RAW in Meteor mode; used instead of a frame from the video. */
+        var photo: String? = null
     )
 
     private val thread = HandlerThread("encoder").apply { start() }
@@ -129,6 +131,29 @@ class ClipRecorder(
             } else {
                 p.endUs = maxOf(p.endUs, minOf(now + postUs, p.firstUs + MAX_CLIP_US))
                 if (score > p.bestScore) { p.bestScore = score; p.bestUs = now; p.info = info }
+            }
+        }
+    }
+
+    /** Drop the clip being collected (the detector decided it was a plane or satellite). */
+    fun cancel() {
+        handler.post { pending = null }
+    }
+
+    /** Attach the RAW photo of this meteor to the clip being collected. */
+    fun attachPhoto(uri: String, info: String) {
+        handler.post {
+            val p = pending
+            if (p != null) {
+                p.photo = uri
+                if (info.isNotEmpty()) p.info = info
+            } else {
+                // The clip already finished; log the photo on its own.
+                saver.execute {
+                    val e = EventLog.Event(System.currentTimeMillis(), sessionId, "meteor", "", uri, 0f, info)
+                    EventLog.append(ctx, e)
+                    listener.onClipSaved(e)
+                }
             }
         }
     }
@@ -225,7 +250,7 @@ class ClipRecorder(
         values.put(MediaStore.Video.Media.IS_PENDING, 0)
         resolver.update(videoUri, values, null, null)
 
-        val photoUri = try {
+        val photoUri = if (pend.photo != null) Uri.parse(pend.photo) else try {
             saveBestFrame(videoUri, (pend.bestUs - base).coerceIn(0L, lastRel), name)
         } catch (e: Exception) {
             Log.w(TAG, "best frame failed", e)

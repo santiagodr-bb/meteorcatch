@@ -63,6 +63,11 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("stills", false)
         set(v) = sp.edit().putBoolean("stills", v).apply()
 
+    /** Meteor mode on RAW: also record a video clip around each meteor. */
+    var meteorVideo: Boolean
+        get() = sp.getBoolean("meteorVideo", true)
+        set(v) = sp.edit().putBoolean("meteorVideo", v).apply()
+
     /** Stills exposure in milliseconds. */
     var stillsMs: Int
         get() = sp.getInt("stillsMs", 500)

@@ -28,7 +28,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Size
 import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -40,16 +43,20 @@ import kotlin.math.min
 import kotlin.math.pow
 
 /**
- * Meteor stills mode. Shoots back-to-back RAW frames straight from the sensor (no noise
- * smoothing, no sharpening, no 8-bit squeeze), checks each one for a new streak, and saves only
- * the frames that have one: a DNG (the full RAW file, for editing) plus a brightened JPEG preview.
+ * Meteor mode on phones with RAW output. Detection runs on RAW frames straight from the sensor
+ * (no noise smoothing, no sharpening, no 8-bit squeeze). When given an encoder surface it also
+ * feeds the video recorder, so each meteor gets a clip as well as a DNG and a JPEG.
+ *
+ * A triggered frame is held (copied) until the detector confirms it was not a plane or satellite,
+ * then saved. If the detector cancels it, it is dropped.
  */
 class StillsCamera(private val ctx: Context, private val listener: Listener) {
 
     interface Listener {
-        /** Every analyzed frame, for the status box and the detection flash. */
+        /** Every analyzed frame, for the status box, the detection flash, and clip control. */
         fun onStillFrame(res: Detector.Result)
-        fun onStillSaved(e: EventLog.Event)
+        /** A photo was saved. If [attachToClip], it belongs to the video clip being recorded. */
+        fun onStillSaved(e: EventLog.Event, attachToClip: Boolean)
         fun onStillsError(msg: String)
     }
 
@@ -70,13 +77,24 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
-    private var targets: List<Surface> = emptyList()
+    private var previewSurface: Surface? = null
+    private var encoderSurface: Surface? = null
+    private var rawSurface: Surface? = null
     private var cfg: CameraController.Config? = null
     private var chars: CameraCharacteristics? = null
     private val results = ConcurrentHashMap<Long, TotalCaptureResult>()
     private var grid = FloatArray(0)
-    private var lastSaveMs = 0L
+    private var lastHoldMs = 0L
     @Volatile private var closed = false
+
+    // The frame being held while the plane check runs (work thread only).
+    private var held: ByteBuffer? = null
+    private var heldW = 0
+    private var heldH = 0
+    private var heldTs = 0L
+    private var heldRes: Detector.Result? = null
+    private var heldKind = "meteor"
+    private var heldAtMs = 0L
 
     @Volatile var detector: Detector? = null
     @Volatile var armed = false
@@ -86,9 +104,12 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
     @Volatile var settingsInfo = ""
     /** Save the next frame no matter what (the Save now button). */
     @Volatile var forceSave = false
+    /** True while the video encoder is part of the camera session. */
+    @Volatile var withVideo = false
+        private set
 
     @SuppressLint("MissingPermission")
-    fun open(c: CameraController.Config, preview: Surface, settings: () -> Settings) {
+    fun open(c: CameraController.Config, preview: Surface, encoder: Surface?, settings: () -> Settings) {
         val raw = c.rawSize ?: run { listener.onStillsError("This camera has no RAW output"); return }
         cfg = c
         closed = false
@@ -105,7 +126,10 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             }
         }, workHandler)
         reader = r
-        targets = listOf(preview, r.surface)
+        previewSurface = preview
+        encoderSurface = encoder
+        rawSurface = r.surface
+        withVideo = encoder != null
 
         try {
             manager.openCamera(c.id, object : CameraDevice.StateCallback() {
@@ -132,10 +156,13 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         }
     }
 
+    private fun targets(): List<Surface> =
+        listOfNotNull(previewSurface, if (withVideo) encoderSurface else null, rawSurface)
+
     @Suppress("DEPRECATION")
     private fun startSession(camera: CameraDevice, s: Settings) {
         try {
-            camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+            camera.createCaptureSession(targets(), object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(cs: CameraCaptureSession) {
                     if (closed) { cs.close(); return }
                     session = cs
@@ -143,7 +170,14 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
                 }
 
                 override fun onConfigureFailed(cs: CameraCaptureSession) {
-                    listener.onStillsError("This camera could not run preview and RAW together")
+                    if (withVideo) {
+                        // This phone can't run RAW and video together. Fall back to photos only.
+                        withVideo = false
+                        listener.onStillsError("This phone can't record video alongside RAW. Meteor mode will save photos only.")
+                        startSession(camera, s)
+                    } else {
+                        listener.onStillsError("This camera could not run preview and RAW together")
+                    }
                 }
             }, camHandler)
         } catch (e: Exception) {
@@ -155,8 +189,8 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             results[ts] = result
-            if (results.size > 12) {
-                val oldest = results.keys.sorted().take(results.size - 12)
+            if (results.size > 40) {
+                val oldest = results.keys.sorted().take(results.size - 40)
                 oldest.forEach { results.remove(it) }
             }
         }
@@ -169,10 +203,12 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             val cs = session ?: return@post
             val c = cfg ?: return@post
             try {
-                val b = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                targets.forEach { b.addTarget(it) }
+                val template = if (withVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                val b = cam.createCaptureRequest(template)
+                targets().forEach { b.addTarget(it) }
                 b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                 b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
                 var expNs = s.exposureMs * 1_000_000L
                 c.exposureRange?.let { expNs = expNs.coerceIn(it.lower, it.upper) }
                 var frameNs = expNs
@@ -199,7 +235,6 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         val det = detector ?: return
         val c = cfg ?: return
         val w = img.width
-        val h = img.height
         val gw = det.gw
         val gh = det.gh
         val cell = w / gw
@@ -232,37 +267,97 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         val res = det.processGrid(grid, img.timestamp)
         listener.onStillFrame(res)
 
-        val now = System.currentTimeMillis()
-        val force = forceSave
-        if (force || (res.triggered && armed && now - lastSaveMs > 2000)) {
+        // Resolve the held frame: drop it if it was a plane, save it once it is confirmed.
+        if (heldTs != 0L) {
+            when {
+                res.vetoTs == heldTs -> heldTs = 0L
+                res.keepTs == heldTs -> flushHeld()
+                System.currentTimeMillis() - heldAtMs > 20_000L -> flushHeld()
+            }
+        }
+
+        if (forceSave) {
             forceSave = false
-            lastSaveMs = now
-            save(img, res, if (force) "manual" else "meteor")
+            flushHeld()
+            hold(img, res, "manual")
+            flushHeld()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (res.triggered && armed && heldTs == 0L && now - lastHoldMs > 2000) {
+            lastHoldMs = now
+            hold(img, res, "meteor")
         }
     }
 
-    private fun save(img: Image, res: Detector.Result, kind: String) {
+    /** Copy the RAW frame (packed, no row padding) so the camera can reuse its buffer. */
+    private fun hold(img: Image, res: Detector.Result, kind: String) {
+        val w = img.width
+        val h = img.height
+        val need = w * h * 2
+        var buf = held
+        if (buf == null || buf.capacity() < need) {
+            buf = ByteBuffer.allocateDirect(need).order(ByteOrder.nativeOrder())
+            held = buf
+        }
+        buf!!.clear()
+        val plane = img.planes[0]
+        val src = plane.buffer.duplicate()
+        val rs = plane.rowStride
+        val rowBytes = w * 2
+        for (y in 0 until h) {
+            src.limit(y * rs + rowBytes)
+            src.position(y * rs)
+            buf.put(src)
+        }
+        buf.flip()
+        heldW = w
+        heldH = h
+        heldTs = img.timestamp
+        heldRes = res
+        heldKind = kind
+        heldAtMs = System.currentTimeMillis()
+    }
+
+    /** Save the held frame now (DNG + JPEG), if there is one. Work thread only. */
+    private fun flushHeld() {
+        val ts = heldTs
+        if (ts == 0L) return
+        heldTs = 0L
+        val buf = held ?: return
+        val res = heldRes ?: return
+        try {
+            save(buf, heldW, heldH, ts, res, heldKind)
+        } catch (e: Exception) {
+            Log.e(TAG, "save failed", e)
+            listener.onStillsError("Could not save photo: ${e.message}")
+        }
+    }
+
+    /** Save any held frame now (used when disarming). */
+    fun flush() {
+        workHandler.post { flushHeld() }
+    }
+
+    private fun save(buf: ByteBuffer, w: Int, h: Int, ts: Long, res: Detector.Result, kind: String) {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val name = "${kind}_still_$stamp"
         val resolver = ctx.contentResolver
 
-        // 1) The full RAW file. Its capture details may arrive a moment after the image.
-        var result: TotalCaptureResult? = null
-        for (i in 0 until 25) {
-            result = results[img.timestamp]
-            if (result != null) break
-            Thread.sleep(20)
-        }
+        // 1) The full RAW file.
         var dngUri: Uri? = null
         val ch = chars
-        val capRes = result
+        val capRes = results[ts]
         if (capRes != null && ch != null) {
             try {
                 dngUri = insert(resolver, "$name.dng", "image/x-adobe-dng")
                 resolver.openOutputStream(dngUri!!)?.use { out ->
                     DngCreator(ch, capRes).use { dc ->
                         dc.setOrientation(exifOrientation(orientationHint))
-                        dc.writeImage(out, img)
+                        val px = buf.duplicate().order(ByteOrder.nativeOrder())
+                        px.position(0)
+                        dc.writeByteBuffer(out, Size(w, h), px, 0)
                     }
                 }
                 publish(resolver, dngUri)
@@ -273,19 +368,12 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             }
         }
 
-        // 2) A brightened JPEG preview, with the detection boxed.
-        var jpgUri: Uri? = null
-        try {
-            val bmp = preview(img, res)
-            jpgUri = insert(resolver, "$name.jpg", "image/jpeg")
-            resolver.openOutputStream(jpgUri!!)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            bmp.recycle()
-            publish(resolver, jpgUri)
-        } catch (e: Exception) {
-            Log.e(TAG, "preview failed", e)
-            listener.onStillsError("Could not save photo: ${e.message}")
-            return
-        }
+        // 2) A JPEG preview, with the detection boxed.
+        val bmp = preview(buf, w, h, res)
+        val jpgUri = insert(resolver, "$name.jpg", "image/jpeg")
+        resolver.openOutputStream(jpgUri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        bmp.recycle()
+        publish(resolver, jpgUri)
 
         val info = buildString {
             if (kind == "manual") append("manual save") else {
@@ -304,28 +392,25 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             seconds = 0f,
             info = info
         )
-        EventLog.append(ctx, e)
-        listener.onStillSaved(e)
+        val attach = withVideo
+        if (!attach) EventLog.append(ctx, e)
+        listener.onStillSaved(e, attach)
     }
 
     /** Half-resolution grayscale from the RAW data. Dark sky stays dark; stars and streaks stand out. */
-    private fun preview(img: Image, res: Detector.Result): Bitmap {
+    private fun preview(buf: ByteBuffer, w: Int, h: Int, res: Detector.Result): Bitmap {
         val c = cfg!!
-        val w = img.width
-        val h = img.height
         val pw = w / 2
         val ph = h / 2
 
         // Average each 2x2 Bayer block (one value per color group), minus black level.
-        val plane = img.planes[0]
-        val sb = plane.buffer.asShortBuffer()
-        val rowShorts = plane.rowStride / 2
+        val sb = buf.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
         val r0 = ShortArray(w)
         val r1 = ShortArray(w)
         val vals = FloatArray(pw * ph)
         for (y in 0 until ph) {
-            sb.position((2 * y) * rowShorts); sb.get(r0, 0, w)
-            sb.position((2 * y + 1) * rowShorts); sb.get(r1, 0, w)
+            sb.position((2 * y) * w); sb.get(r0, 0, w)
+            sb.position((2 * y + 1) * w); sb.get(r1, 0, w)
             for (x in 0 until pw) {
                 val sum = (r0[2 * x].toInt() and 0xFFFF) + (r0[2 * x + 1].toInt() and 0xFFFF) +
                     (r1[2 * x].toInt() and 0xFFFF) + (r1[2 * x + 1].toInt() and 0xFFFF)
@@ -390,9 +475,10 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         else -> ExifInterface.ORIENTATION_NORMAL
     }
 
-    /** Close the camera and wait for it. */
+    /** Close the camera and wait for it. A frame still being held is saved first. */
     fun close() {
         closed = true
+        workHandler.post { flushHeld() }
         val done = CountDownLatch(1)
         camHandler.post {
             try { session?.close() } catch (_: Exception) {}
@@ -404,8 +490,10 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         done.await(2, TimeUnit.SECONDS)
         val r = reader
         reader = null
-        workHandler.post { try { r?.close() } catch (_: Exception) {} }
-        results.clear()
+        workHandler.post {
+            try { r?.close() } catch (_: Exception) {}
+            results.clear()
+        }
     }
 
     fun shutdown() {

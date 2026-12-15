@@ -180,7 +180,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             return
         }
         rec.preUs = prefs.preSec * 1_000_000L
-        rec.postUs = prefs.postSec * 1_000_000L
+        rec.postUs = maxOf(prefs.postSec * 1_000_000L, minPostUs())
         recorder = rec
 
         val d = Detector(c.analysisSize.width / 2, c.analysisSize.height / 2)
@@ -223,8 +223,22 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity, prefs.zoom, prefs.lowNr)
     }
 
+    /** Meteor mode runs on RAW frames whenever the camera offers them. */
     private fun useStills(): Boolean =
-        prefs.stills && prefs.mode == Detector.Kind.METEOR && cfg?.rawSize != null
+        prefs.mode == Detector.Kind.METEOR && cfg?.rawSize != null
+
+    /** How long after a meteor trigger the plane check may still cancel it. */
+    private fun watchWindowMs(): Long {
+        val frameMs = if (useStills()) prefs.stillsMs.toLong() else 1000L / prefs.fps
+        return maxOf(2_500L, frameMs * 7 / 2)
+    }
+
+    /** Clips must stay open past the plane check, and long enough for the RAW photo to attach. */
+    private fun minPostUs(): Long = when {
+        prefs.mode != Detector.Kind.METEOR -> 0L
+        useStills() -> watchWindowMs() * 1000 + 4_000_000L
+        else -> watchWindowMs() * 1000 + 1_500_000L
+    }
 
     private fun startStills(c: CameraController.Config) {
         val raw = c.rawSize ?: return
@@ -235,7 +249,25 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         stills.detector = d
         stills.orientationHint = orientationHint
         stills.settingsInfo = settingsSummary()
-        stills.open(c, surfaceView.holder.surface) { stillsSettings() }
+        // Video clips alongside RAW: the recorder runs at the RAW frame rate (at least 1 fps).
+        var encoder: Surface? = null
+        if (prefs.meteorVideo) {
+            val fps = maxOf(1, 1000 / prefs.stillsMs)
+            val rec = try {
+                ClipRecorder(this, c.videoSize.width, c.videoSize.height, fps, orientationHint, this)
+            } catch (e: Exception) {
+                showMessage("Video clips unavailable: ${e.message}", 15_000)
+                null
+            }
+            if (rec != null) {
+                rec.preUs = prefs.preSec * 1_000_000L
+                rec.postUs = maxOf(prefs.postSec * 1_000_000L, minPostUs())
+                rec.sessionId = sessionId
+                recorder = rec
+                encoder = rec.inputSurface
+            }
+        }
+        stills.open(c, surfaceView.holder.surface, encoder) { stillsSettings() }
         running = true
         refreshButtons()
     }
@@ -269,7 +301,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private val stillsListener = object : StillsCamera.Listener {
         override fun onStillFrame(res: Detector.Result) {
             lastHot = res.hotCells
+            if (res.vetoTs != 0L) {
+                recorder?.cancel()
+                ui.post { showMessage("Skipped a plane or satellite", 4_000) }
+            }
             if (res.triggered && armed) {
+                val info = "${res.reason} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
+                    "${res.cells} cells · ${settingsSummary()}"
+                recorder?.trigger("meteor", res.score, info)
                 val box = res.box?.let {
                     if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
                     else RectF(it[0], it[1], it[2], it[3])
@@ -278,7 +317,12 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             }
         }
 
-        override fun onStillSaved(e: EventLog.Event) = onClipSaved(e)
+        override fun onStillSaved(e: EventLog.Event, attachToClip: Boolean) {
+            val rec = recorder
+            val photo = e.photo
+            if (attachToClip && rec != null && photo != null) rec.attachPhoto(photo, e.info)
+            else onClipSaved(e)
+        }
 
         override fun onStillsError(msg: String) {
             ui.post { showMessage(msg, 15_000) }
@@ -355,6 +399,10 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         val plane = image.planes[0]
         val res = d.process(plane.buffer, plane.rowStride, image.width, image.height, image.timestamp)
         lastHot = res.hotCells
+        if (res.vetoTs != 0L) {
+            recorder?.cancel()
+            ui.post { showMessage("Skipped a plane or satellite", 4_000) }
+        }
         if (res.triggered && armed) {
             val kind = if (d.mode == Detector.Kind.LIGHTNING) "lightning" else "meteor"
             val info = "${res.reason} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
@@ -404,6 +452,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         } else {
             armed = false
             stills.armed = false
+            stills.flush()
             recorder?.flush()
         }
         refreshButtons()
@@ -450,7 +499,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         lastUiUpdate = SystemClock.uptimeMillis()
         val modeName = when {
             prefs.mode == Detector.Kind.LIGHTNING -> "LIGHTNING"
-            useStills() -> "METEOR STILLS (RAW)"
+            useStills() && stills.withVideo -> "METEOR (RAW + video)"
+            useStills() -> "METEOR (RAW photos)"
             else -> "METEOR"
         }
         val head = when {
@@ -519,16 +569,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         buttonColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         armBtn = addButton("ARM") { setArmed(!armed) }
         modeBtn = addButton("MODE") {
-            // Meteor video -> Meteor stills (if the camera has RAW) -> Lightning -> Meteor video
-            val rawOk = cfg?.rawSize != null
-            when {
-                prefs.mode == Detector.Kind.METEOR && !prefs.stills && rawOk -> prefs.stills = true
-                prefs.mode == Detector.Kind.METEOR -> {
-                    prefs.stills = false
-                    prefs.mode = Detector.Kind.LIGHTNING
-                }
-                else -> prefs.mode = Detector.Kind.METEOR
-            }
+            // Meteor (RAW + video where possible) <-> Lightning (video)
+            prefs.mode = if (prefs.mode == Detector.Kind.METEOR) Detector.Kind.LIGHTNING else Detector.Kind.METEOR
             if (useStills() != stillsActive) restartCamera()
             else detector?.let { applyDetectorSettings(it); it.reset() }
             refreshButtons(); updateStatus()
@@ -537,7 +579,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         saveBtn = addButton("SAVE NOW") {
             if (running) {
                 if (stillsActive) stills.forceSave = true
-                else recorder?.trigger("manual", 0f, "manual save · ${settingsSummary()}")
+                recorder?.trigger("manual", 0f, "manual save · ${settingsSummary()}")
                 showMessage("Saving...", 4_000)
             }
         }
@@ -611,7 +653,6 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         armBtn.text = if (armed) "STOP" else "ARM"
         modeBtn.text = when {
             prefs.mode == Detector.Kind.LIGHTNING -> "Mode: Lightning"
-            useStills() -> "Mode: Stills"
             else -> "Mode: Meteor"
         }
         saveBtn.text = "Save now"
@@ -684,15 +725,15 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         })
         box.addView(slider(1, 15, prefs.postSec, { "Keep after trigger: $it s" }) {
             prefs.postSec = it
-            recorder?.postUs = it * 1_000_000L
+            recorder?.postUs = maxOf(it * 1_000_000L, minPostUs())
         })
 
         box.addView(heading("Camera"))
         box.addView(note("Exposure per frame. Longer exposures gather more light, so fainter meteors show up, " +
             "but the video gets choppier. Use 1/30 for lightning."))
         if (useStills() && c != null) {
-            box.addView(note("Stills mode reads the sensor's RAW data directly, with no smoothing. Only frames " +
-                "with a new streak are saved, as a DNG (full RAW) plus a brightened JPEG."))
+            box.addView(note("Meteor mode reads the sensor's RAW data directly, with no smoothing. Each meteor " +
+                "is saved as a DNG (full RAW) plus a JPEG, and a video clip if turned on below."))
             val sRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (ms in StillsCamera.exposureChoices(c)) {
                 val b = Button(this).apply {
@@ -702,8 +743,11 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                     setOnClickListener {
                         if (prefs.stillsMs != ms) {
                             prefs.stillsMs = ms
-                            pushCameraSettings()
-                            detector?.reset()
+                            // The video recorder's frame rate follows the exposure, so restart it.
+                            if (prefs.meteorVideo) restartCamera() else {
+                                pushCameraSettings()
+                                detector?.reset()
+                            }
                             buildSettings()
                         }
                     }
@@ -714,6 +758,11 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                 })
             }
             box.addView(sRow)
+            box.addView(toggle("Record video clips too", prefs.meteorVideo) {
+                prefs.meteorVideo = it
+                restartCamera()
+                buildSettings()
+            })
         }
         if (!useStills()) {
         val longOk = c?.manualSensor == true && prefs.nightBoost

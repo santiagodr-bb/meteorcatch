@@ -11,12 +11,14 @@ streak or a lightning flash. Everything else is thrown away.
 - **Meteor mode** fires on a small bright streak, or on a blob that moves fast in a steady
   direction. Slow movers such as planes and satellites, and whole-sky changes, are ignored.
 - **Lightning mode** fires when a large share of the sky brightens at once.
-- **Meteor stills mode** reads RAW frames straight from the sensor (no smoothing, no 8-bit squeeze),
-  checks each for a new straight streak, and saves only those frames as DNG plus a brightened JPEG.
+- **Meteor mode** (on phones with RAW output) detects on RAW frames straight from the sensor
+  (no smoothing, no 8-bit squeeze) and saves each meteor as a DNG plus a JPEG, with a video clip
+  around it. If a phone can't record video alongside RAW, it saves photos only.
 - A small brightening of the whole frame (a porch light coming on) is treated as a lighting change,
   not a meteor.
-- Anything that was already nearby 1 to 3 seconds earlier is treated as a plane or satellite and
-  skipped, since a meteor is gone within about a second.
+- Planes and satellites: anything seen for over a second moving along one steady straight path is
+  skipped, and a meteor trigger is held for a few seconds and cancelled if the object keeps moving
+  steadily (a plane that just entered the frame). Meteors are gone within about a second.
 - On a trigger it saves a clip from a few seconds before to a few seconds after to
   `Movies/FlashCatch`, plus the brightest frame as a photo in `Pictures/FlashCatch`.
   Triggers that overlap are merged into one clip (60 second cap).
@@ -26,7 +28,7 @@ streak or a lightning flash. Everything else is thrown away.
 | Button | What it does |
 | --- | --- |
 | ARM / STOP | Start or stop saving triggered clips. The preview runs either way. |
-| Mode | Cycle Meteor (video), Stills (RAW), and Lightning. |
+| Mode | Switch between Meteor and Lightning. |
 | Save now | Save a clip right now. Handy for testing. |
 | Mask | Drag boxes over trees, roofs, or lights so changes there are ignored. Tap a box to remove it. |
 | Normal / Red / Dark | Cycles the screen: normal, red night-vision mode, then fully dark. Detections still flash a red box when dark. |
