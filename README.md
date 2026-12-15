@@ -15,6 +15,8 @@ streak or a lightning flash. Everything else is thrown away.
   checks each for a new straight streak, and saves only those frames as DNG plus a brightened JPEG.
 - A small brightening of the whole frame (a porch light coming on) is treated as a lighting change,
   not a meteor.
+- Anything that was already nearby 1 to 3 seconds earlier is treated as a plane or satellite and
+  skipped, since a meteor is gone within about a second.
 - On a trigger it saves a clip from a few seconds before to a few seconds after to
   `Movies/FlashCatch`, plus the brightest frame as a photo in `Pictures/FlashCatch`.
   Triggers that overlap are merged into one clip (60 second cap).

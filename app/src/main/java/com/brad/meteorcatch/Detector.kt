@@ -17,6 +17,7 @@ import kotlin.math.sqrt
  * Meteor mode first removes any small brightening of the whole frame (a porch light, thin cloud
  * catching light) and then looks for either a straight, thin, unbroken streak in one frame, or
  * (at short exposures only) a dot moving forward along a straight line across 4+ frames.
+ * Anything that was already nearby 1 to 3 seconds earlier is treated as a plane or satellite.
  */
 class Detector(val gw: Int, val gh: Int) {
 
@@ -75,6 +76,10 @@ class Detector(val gw: Int, val gh: Int) {
     private var lastNs = 0L
     private var frameNs = 33_000_000L
 
+    /** Where the main bright object was in recent frames, to spot planes and satellites. */
+    private class Seen(val ts: Long, val cx: Float, val cy: Float, val size: Int)
+    private val seenLog = ArrayDeque<Seen>()
+
     private val trackX = ArrayList<Float>()
     private val trackY = ArrayList<Float>()
     private val trackT = ArrayList<Long>()
@@ -101,6 +106,7 @@ class Detector(val gw: Int, val gh: Int) {
             resetRequested = false
             frames = 0
             clearTrack()
+            seenLog.clear()
         }
         if (frames == 0) {
             System.arraycopy(cur, 0, bg, 0, n)
@@ -183,6 +189,12 @@ class Detector(val gw: Int, val gh: Int) {
             return Result(false, 0f, hotCount, null, shift = shift)
         }
 
+        // Was something like it already there 1 to 3 seconds ago, within reach of a slow mover?
+        // Then it is a plane or satellite, not a meteor (meteors are gone within about a second).
+        val slowMover = alreadyThere(blob, tsNs)
+        seenLog.addLast(Seen(tsNs, blob.cx, blob.cy, blob.size))
+        while (seenLog.isNotEmpty() && tsNs - seenLog.first().ts > 3_000_000_000L) seenLog.removeFirst()
+
         val box = floatArrayOf(
             blob.minX.toFloat() / gw, blob.minY.toFloat() / gh,
             (blob.maxX + 1).toFloat() / gw, (blob.maxY + 1).toFloat() / gh
@@ -226,7 +238,7 @@ class Detector(val gw: Int, val gh: Int) {
             }
         }
 
-        return if (streak || moving) Result(
+        return if ((streak || moving) && !slowMover) Result(
             true, blob.sumD, hotCount, box,
             reason = if (streak) "streak" else "motion",
             lengthPx = (blob.length / cellsPerPx).toInt(),
@@ -366,6 +378,19 @@ class Detector(val gw: Int, val gh: Int) {
             }
         }
         return tail
+    }
+
+    private fun alreadyThere(b: Blob, tsNs: Long): Boolean {
+        var frames = 0
+        for (s in seenLog) {
+            val age = (tsNs - s.ts) / 1e9f
+            if (age < 1f || age > 3f) continue
+            // A slow mover (under about 64 px/s) could have come this far since then.
+            val reach = (64f * age + 30f) * cellsPerPx
+            val similar = s.size * 3 >= b.size && s.size <= b.size * 3
+            if (similar && dist(s.cx, s.cy, b.cx, b.cy) <= reach) frames++
+        }
+        return frames >= 2
     }
 
     private fun expireTrack(tsNs: Long, gapNs: Long) {

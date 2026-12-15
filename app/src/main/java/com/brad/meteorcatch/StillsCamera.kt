@@ -37,7 +37,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
+import kotlin.math.pow
 
 /**
  * Meteor stills mode. Shoots back-to-back RAW frames straight from the sensor (no noise
@@ -308,7 +308,7 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         listener.onStillSaved(e)
     }
 
-    /** Half-resolution grayscale from the RAW data, stretched so faint sky detail shows. */
+    /** Half-resolution grayscale from the RAW data. Dark sky stays dark; stars and streaks stand out. */
     private fun preview(img: Image, res: Detector.Result): Bitmap {
         val c = cfg!!
         val w = img.width
@@ -316,28 +316,39 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         val pw = w / 2
         val ph = h / 2
 
-        // Stretch limits from the analysis grid (already black-level corrected).
-        val sorted = grid.copyOf().also { java.util.Arrays.sort(it) }
-        val lo = sorted[(sorted.size * 0.5).toInt()]
-        val hi = max(lo + 1f, sorted[(sorted.size * 0.998).toInt()])
-        val span = hi - lo
-
+        // Average each 2x2 Bayer block (one value per color group), minus black level.
         val plane = img.planes[0]
         val sb = plane.buffer.asShortBuffer()
         val rowShorts = plane.rowStride / 2
         val r0 = ShortArray(w)
         val r1 = ShortArray(w)
-        val px = IntArray(pw * ph)
+        val vals = FloatArray(pw * ph)
         for (y in 0 until ph) {
             sb.position((2 * y) * rowShorts); sb.get(r0, 0, w)
             sb.position((2 * y + 1) * rowShorts); sb.get(r1, 0, w)
             for (x in 0 until pw) {
                 val sum = (r0[2 * x].toInt() and 0xFFFF) + (r0[2 * x + 1].toInt() and 0xFFFF) +
                     (r1[2 * x].toInt() and 0xFFFF) + (r1[2 * x + 1].toInt() and 0xFFFF)
-                val v = (sum / 4f - c.blackLevel - lo) / span
-                val g = (sqrt(v.coerceIn(0f, 1f)) * 255f).toInt()
-                px[y * pw + x] = Color.rgb(g, g, g)
+                vals[y * pw + x] = sum / 4f - c.blackLevel
             }
+        }
+
+        // Sky level and noise from a sample. Black point sits just above the sky so the grain
+        // stays dark; white point is far above it so stars and streaks keep their shape.
+        val step = max(1, vals.size / 200_000)
+        val sample = FloatArray(vals.size / step) { vals[it * step] }
+        java.util.Arrays.sort(sample)
+        val p50 = sample[(sample.size * 0.50).toInt()]
+        val p84 = sample[(sample.size * 0.84).toInt()]
+        val sigma = max(0.5f, p84 - p50)
+        val lo = p50 + 0.5f * sigma
+        val span = 50f * sigma
+
+        val px = IntArray(pw * ph)
+        for (i in vals.indices) {
+            val v = ((vals[i] - lo) / span).coerceIn(0f, 1f)
+            val g = (v.pow(0.6f) * 255f).toInt()
+            px[i] = Color.rgb(g, g, g)
         }
         var bmp = Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888)
         res.box?.let { b ->
