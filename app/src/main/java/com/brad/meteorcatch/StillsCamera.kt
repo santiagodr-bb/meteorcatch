@@ -107,6 +107,14 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
     /** True while the video encoder is part of the camera session. */
     @Volatile var withVideo = false
         private set
+    /** Free version: stamp the FlashCatch mark on the JPEG. */
+    @Volatile var watermark = false
+    /** Save the full RAW (DNG) file. Pro only. */
+    @Volatile var saveRaw = true
+    /** Pro: add each catch to the session's stacked image. */
+    @Volatile var stacking = false
+    /** Called with the stack's catch count after each update. */
+    @Volatile var onStacked: ((Int) -> Unit)? = null
 
     @SuppressLint("MissingPermission")
     fun open(c: CameraController.Config, preview: Surface, encoder: Surface?, settings: () -> Settings) {
@@ -349,7 +357,7 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         var dngUri: Uri? = null
         val ch = chars
         val capRes = results[ts]
-        if (capRes != null && ch != null) {
+        if (saveRaw && capRes != null && ch != null) {
             try {
                 dngUri = insert(resolver, "$name.dng", "image/x-adobe-dng")
                 resolver.openOutputStream(dngUri!!)?.use { out ->
@@ -368,8 +376,24 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             }
         }
 
-        // 2) A JPEG preview, with the detection boxed.
-        val bmp = preview(buf, w, h, res)
+        // 2) A clean upright picture, added to the session's stack (Pro).
+        val clean = preview(buf, w, h)
+        val box = res.box?.let { rotateBox(it, orientationHint) }
+        if (stacking && kind != "manual") {
+            val n = Stacker.add(ctx, sessionId, clean, box, whole = false)
+            if (n > 0) onStacked?.invoke(n)
+        }
+
+        // 3) The JPEG: the detection boxed in red, plus the mark in the free version.
+        var bmp = clean.copy(Bitmap.Config.ARGB_8888, true)
+        clean.recycle()
+        box?.let { b ->
+            val p = Paint().apply { color = Color.RED; style = Paint.Style.STROKE; strokeWidth = 4f }
+            val pad = 20f
+            Canvas(bmp).drawRect(b[0] * bmp.width - pad, b[1] * bmp.height - pad,
+                b[2] * bmp.width + pad, b[3] * bmp.height + pad, p)
+        }
+        if (watermark) bmp = Watermark.stamp(bmp)
         val jpgUri = insert(resolver, "$name.jpg", "image/jpeg")
         resolver.openOutputStream(jpgUri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
         bmp.recycle()
@@ -381,7 +405,7 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
                 append(String.format(Locale.US, "%.1f", res.meanJump)).append(" · ").append(res.cells).append(" cells")
             }
             if (settingsInfo.isNotEmpty()) append(" · ").append(settingsInfo)
-            if (dngUri == null) append(" · no RAW file")
+            if (saveRaw && dngUri == null) append(" · no RAW file")
         }
         val e = EventLog.Event(
             time = System.currentTimeMillis(),
@@ -397,8 +421,21 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         listener.onStillSaved(e, attach)
     }
 
-    /** Half-resolution grayscale from the RAW data. Dark sky stays dark; stars and streaks stand out. */
-    private fun preview(buf: ByteBuffer, w: Int, h: Int, res: Detector.Result): Bitmap {
+    /** Box (0..1) in the camera's frame, turned the same way as the upright picture. */
+    private fun rotateBox(b: FloatArray, deg: Int): FloatArray {
+        fun turn(x: Float, y: Float): Pair<Float, Float> = when (deg) {
+            90 -> Pair(1f - y, x)
+            180 -> Pair(1f - x, 1f - y)
+            270 -> Pair(y, 1f - x)
+            else -> Pair(x, y)
+        }
+        val (ax, ay) = turn(b[0], b[1])
+        val (bx, by) = turn(b[2], b[3])
+        return floatArrayOf(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+    }
+
+    /** Half-resolution grayscale from the RAW data, turned upright. Dark sky stays dark; stars and streaks stand out. */
+    private fun preview(buf: ByteBuffer, w: Int, h: Int): Bitmap {
         val c = cfg!!
         val pw = w / 2
         val ph = h / 2
@@ -436,14 +473,6 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             px[i] = Color.rgb(g, g, g)
         }
         var bmp = Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888)
-        res.box?.let { b ->
-            val m = bmp.copy(Bitmap.Config.ARGB_8888, true)
-            bmp.recycle()
-            bmp = m
-            val p = Paint().apply { color = Color.RED; style = Paint.Style.STROKE; strokeWidth = 4f }
-            val pad = 20f
-            Canvas(bmp).drawRect(b[0] * pw - pad, b[1] * ph - pad, b[2] * pw + pad, b[3] * ph + pad, p)
-        }
         if (orientationHint != 0) {
             val rot = Bitmap.createBitmap(bmp, 0, 0, pw, ph, Matrix().apply { postRotate(orientationHint.toFloat()) }, true)
             bmp.recycle()

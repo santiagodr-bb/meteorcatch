@@ -52,7 +52,9 @@ class ClipRecorder(
         var bestScore: Float,
         var info: String,
         /** Photo made from RAW in Meteor mode; used instead of a frame from the video. */
-        var photo: String? = null
+        var photo: String? = null,
+        /** Detection box at the best moment (0..1 of the camera frame). */
+        var box: FloatArray? = null
     )
 
     private val thread = HandlerThread("encoder").apply { start() }
@@ -71,6 +73,12 @@ class ClipRecorder(
     @Volatile var preUs = 3_000_000L
     @Volatile var postUs = 4_000_000L
     @Volatile var sessionId = 0L
+    /** Free version without the video mark: stamp the mark on the saved photo instead. */
+    @Volatile var stampPhotos = false
+    /** Pro: add each catch's best frame to the session's stacked image. */
+    @Volatile var stacking = false
+    /** Called with the stack's catch count after each update. */
+    @Volatile var onStacked: ((Int) -> Unit)? = null
 
     init {
         val format = MediaFormat.createVideoFormat(MIME, width, height).apply {
@@ -117,7 +125,7 @@ class ClipRecorder(
     }
 
     /** Called from any thread when the detector fires. Overlapping triggers extend one clip. */
-    fun trigger(kind: String, score: Float, info: String = "") {
+    fun trigger(kind: String, score: Float, info: String = "", box: FloatArray? = null) {
         handler.post {
             if (released) return@post
             val now = lastPtsUs
@@ -126,11 +134,11 @@ class ClipRecorder(
                 pending = Pending(
                     kind, System.currentTimeMillis(), now,
                     startUs = now - preUs, endUs = now + postUs,
-                    bestUs = now, bestScore = score, info = info
+                    bestUs = now, bestScore = score, info = info, box = box
                 )
             } else {
                 p.endUs = maxOf(p.endUs, minOf(now + postUs, p.firstUs + MAX_CLIP_US))
-                if (score > p.bestScore) { p.bestScore = score; p.bestUs = now; p.info = info }
+                if (score > p.bestScore) { p.bestScore = score; p.bestUs = now; p.info = info; p.box = box }
             }
         }
     }
@@ -251,7 +259,7 @@ class ClipRecorder(
         resolver.update(videoUri, values, null, null)
 
         val photoUri = if (pend.photo != null) Uri.parse(pend.photo) else try {
-            saveBestFrame(videoUri, (pend.bestUs - base).coerceIn(0L, lastRel), name)
+            saveBestFrame(videoUri, (pend.bestUs - base).coerceIn(0L, lastRel), name, pend)
         } catch (e: Exception) {
             Log.w(TAG, "best frame failed", e)
             null
@@ -270,15 +278,26 @@ class ClipRecorder(
         listener.onClipSaved(event)
     }
 
-    private fun saveBestFrame(videoUri: Uri, timeUs: Long, name: String): Uri? {
+    private fun saveBestFrame(videoUri: Uri, timeUs: Long, name: String, pend: Pending): Uri? {
         val r = MediaMetadataRetriever()
-        val bmp: Bitmap? = try {
+        var bmp: Bitmap? = try {
             r.setDataSource(ctx, videoUri)
             r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
         } finally {
             r.release()
         }
         if (bmp == null) return null
+
+        // Pro: add this catch to the session's stack. The frame comes back already turned
+        // the way the clip plays, so turn the detection box the same way.
+        if (stacking && pend.kind != "manual") {
+            val lightning = pend.kind == "lightning"
+            val box = pend.box?.let { turnBox(it, orientationHint) }
+            val n = Stacker.add(ctx, sessionId, bmp, box, whole = lightning || box == null)
+            if (n > 0) onStacked?.invoke(n)
+        }
+        if (stampPhotos) bmp = Watermark.stamp(bmp)
+
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
@@ -295,6 +314,18 @@ class ClipRecorder(
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
         return uri
+    }
+
+    private fun turnBox(b: FloatArray, deg: Int): FloatArray {
+        fun turn(x: Float, y: Float): Pair<Float, Float> = when (deg) {
+            90 -> Pair(1f - y, x)
+            180 -> Pair(1f - x, 1f - y)
+            270 -> Pair(y, 1f - x)
+            else -> Pair(x, y)
+        }
+        val (ax, ay) = turn(b[0], b[1])
+        val (bx, by) = turn(b[2], b[3])
+        return floatArrayOf(minOf(ax, bx), minOf(ay, by), maxOf(ax, bx), maxOf(ay, by))
     }
 
     companion object {

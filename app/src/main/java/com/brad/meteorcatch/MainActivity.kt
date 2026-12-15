@@ -50,6 +50,10 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private var lastDiagMs = 0L
     private val diagExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var recorder: ClipRecorder? = null
+    private var watermarker: VideoWatermark? = null
+    @Volatile private var stackCount = 0
+    private var versionTaps = 0
+    private var lastVersionTap = 0L
     @Volatile private var detector: Detector? = null
 
     private var surfaceReady = false
@@ -182,12 +186,13 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         rec.preUs = prefs.preSec * 1_000_000L
         rec.postUs = maxOf(prefs.postSec * 1_000_000L, minPostUs())
         recorder = rec
+        applyPlan()
 
         val d = Detector(c.analysisSize.width / 2, c.analysisSize.height / 2)
         applyDetectorSettings(d)
         detector = d
 
-        camera.open(c, surfaceView.holder.surface, rec.inputSurface) { requestSettings() }
+        camera.open(c, surfaceView.holder.surface, encoderInput(rec, c)) { requestSettings() }
         running = true
         refreshButtons()
     }
@@ -205,6 +210,9 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         } else {
             camera.close()
         }
+        // The camera has stopped; take down the watermark step before the encoder.
+        watermarker?.release()
+        watermarker = null
         recorder?.release()
         recorder = null
         refreshButtons()
@@ -264,12 +272,46 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                 rec.postUs = maxOf(prefs.postSec * 1_000_000L, minPostUs())
                 rec.sessionId = sessionId
                 recorder = rec
-                encoder = rec.inputSurface
+                encoder = encoderInput(rec, c)
             }
         }
+        applyPlan()
         stills.open(c, surfaceView.holder.surface, encoder) { stillsSettings() }
         running = true
         refreshButtons()
+    }
+
+    /**
+     * The surface the camera should draw video into. Free: through the watermark step.
+     * Pro (or if the watermark step can't start): straight into the encoder.
+     */
+    private fun encoderInput(rec: ClipRecorder, c: CameraController.Config): Surface {
+        if (prefs.pro) return rec.inputSurface
+        return try {
+            val wm = VideoWatermark(rec.inputSurface, c.videoSize.width, c.videoSize.height, orientationHint)
+            watermarker = wm
+            wm.inputSurface
+        } catch (e: Exception) {
+            // Clips go unmarked; mark their photos instead.
+            rec.stampPhotos = true
+            showMessage("Video watermark unavailable on this phone", 8_000)
+            rec.inputSurface
+        }
+    }
+
+    /** Free/Pro features that can change without restarting the camera. */
+    private fun applyPlan() {
+        val pro = prefs.pro
+        val stack = pro && prefs.stacking
+        val onStacked: (Int) -> Unit = { n -> stackCount = n }
+        stills.watermark = !pro
+        stills.saveRaw = pro
+        stills.stacking = stack
+        stills.onStacked = onStacked
+        recorder?.let {
+            it.stacking = stack
+            it.onStacked = onStacked
+        }
     }
 
     private fun stillsSettings(): StillsCamera.Settings {
@@ -407,7 +449,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             val kind = if (d.mode == Detector.Kind.LIGHTNING) "lightning" else "meteor"
             val info = "${res.reason} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
                 "${res.cells} cells · ${settingsSummary()}"
-            recorder?.trigger(kind, res.score, info)
+            recorder?.trigger(kind, res.score, info, res.box)
             if (diagOn) saveDiagnostic(plane.buffer, plane.rowStride, image.width, image.height, res.box, info)
             val box = res.box?.let {
                 if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
@@ -444,6 +486,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             }
             sessionId = System.currentTimeMillis()
             savedCount = 0
+            stackCount = 0
             recorder?.sessionId = sessionId
             stills.sessionId = sessionId
             detector?.reset()
@@ -519,8 +562,9 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         val power = if (plugged) "Battery $batteryPct% (charging)" else "Battery $batteryPct%"
         val sb = StringBuilder()
         sb.append(head).append('\n')
-        sb.append("Saved: $savedCount · Noise: $lastHot cells · $power").append('\n')
-        sb.append(exposure).append(focus).append(zoom)
+        val stacked = if (prefs.pro && prefs.stacking && stackCount > 0) " · Stacked: $stackCount" else ""
+        sb.append("Saved: $savedCount$stacked · Noise: $lastHot cells · $power").append('\n')
+        sb.append(exposure).append(focus).append(zoom).append(if (prefs.pro) " · Pro" else " · Free")
         val m = message
         if (m != null && SystemClock.uptimeMillis() < messageUntil) sb.append('\n').append(m)
         status.text = sb.toString()
@@ -849,6 +893,24 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         box.addView(note("Snapshots show exactly what the detector saw, saved to Pictures/FlashCatch/Diagnostics. " +
             "Log has a Share button for the trigger details."))
 
+        box.addView(heading("FlashCatch Pro"))
+        if (prefs.pro) {
+            box.addView(note("Pro is on: no watermark, full RAW (DNG) files in Meteor mode, and streak stacking."))
+            box.addView(toggle("Streak stacking", prefs.stacking) {
+                prefs.stacking = it
+                applyPlan()
+            })
+            box.addView(note("Each armed session builds one picture with every catch layered in, updated after " +
+                "each catch: Pictures/FlashCatch/stack_(start time).jpg."))
+        } else {
+            box.addView(note("Free version: photos and clips carry a small FlashCatch mark, and Meteor mode saves " +
+                "JPEG photos only. Pro removes the mark and adds full RAW (DNG) files and streak stacking."))
+            box.addView(toggle("Streak stacking (Pro)", false) {
+                showMessage("Streak stacking is part of FlashCatch Pro", 5_000)
+                buildSettings()
+            })
+        }
+
         box.addView(heading("Power"))
         box.addView(slider(5, 50, prefs.batteryStop, { "Stop at battery: $it%" }) { prefs.batteryStop = it })
 
@@ -864,6 +926,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             }
         })
 
+        box.addView(TextView(this).apply {
+            text = "FlashCatch ${BuildConfig.VERSION_NAME} · ${if (prefs.pro) "Pro" else "Free"}"
+            textSize = 12f
+            setTextColor(if (darkLevel > 0) Color.rgb(170, 30, 30) else Color.rgb(140, 140, 150))
+            setPadding(0, dp(18), 0, dp(4))
+            setOnClickListener { onVersionTap() }
+        })
+
         box.addView(Button(this).apply {
             text = "Close"
             isAllCaps = false
@@ -872,6 +942,24 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(16)
         })
+    }
+
+    /** Test builds only: tap the version 7 times to switch between Free and Pro. */
+    private fun onVersionTap() {
+        if (!BuildConfig.TEST_TOOLS) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastVersionTap > 1_500) versionTaps = 0
+        lastVersionTap = now
+        versionTaps++
+        if (versionTaps in 4..6) showMessage("${7 - versionTaps} more taps for the test switch", 1_500)
+        if (versionTaps >= 7) {
+            versionTaps = 0
+            prefs.pro = !prefs.pro
+            // The watermark step sits in the camera pipeline, so restart it.
+            restartCamera()
+            buildSettings()
+            showMessage(if (prefs.pro) "Test switch: Pro" else "Test switch: Free", 6_000)
+        }
     }
 
     private fun heading(t: String) = TextView(this).apply {

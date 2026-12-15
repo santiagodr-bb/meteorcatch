@@ -53,6 +53,18 @@ For tuning, each trigger can save a snapshot of exactly what the detector saw to
 The app also stops on its own when the battery hits your cutoff while unplugged, or if the phone
 gets too hot. Clips already captured are kept.
 
+## Free and Pro
+
+- **Free:** photos and video clips carry a small FlashCatch mark in the bottom-right corner, and
+  Meteor mode saves JPEG photos only.
+- **Pro:** no mark, full RAW (DNG) files in Meteor mode, and streak stacking. Each armed session
+  builds `Pictures/FlashCatch/stack_(start time).jpg`, with every catch layered onto one picture
+  and updated after each catch. Meteors are blended in only around the streak so stars stay sharp;
+  lightning is blended across the whole frame.
+- **Test switch:** in test builds, tap the version line at the bottom of Settings 7 times to flip
+  between Free and Pro. A Play Store build (`FLASHCATCH_STORE_BUILD=true`) leaves it out. Purchases
+  through Google Play come later.
+
 ## Building
 
 Every push to `main` builds the APK on GitHub Actions and publishes it to the **latest** release.

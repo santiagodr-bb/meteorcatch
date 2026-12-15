@@ -83,6 +83,16 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("diagnostics", true)
         set(v) = sp.edit().putBoolean("diagnostics", v).apply()
 
+    /** Pro unlocked. For now only the hidden test switch sets this; later, Play purchases. */
+    var pro: Boolean
+        get() = sp.getBoolean("pro", false)
+        set(v) = sp.edit().putBoolean("pro", v).apply()
+
+    /** Pro: build one image per session with every catch layered onto it. */
+    var stacking: Boolean
+        get() = sp.getBoolean("stacking", true)
+        set(v) = sp.edit().putBoolean("stacking", v).apply()
+
     /** Mask rectangles in normalized screen coordinates. */
     var maskRects: List<RectF>
         get() {
