@@ -49,7 +49,8 @@ class ClipRecorder(
         var startUs: Long,
         var endUs: Long,
         var bestUs: Long,
-        var bestScore: Float
+        var bestScore: Float,
+        var info: String
     )
 
     private val thread = HandlerThread("encoder").apply { start() }
@@ -114,7 +115,7 @@ class ClipRecorder(
     }
 
     /** Called from any thread when the detector fires. Overlapping triggers extend one clip. */
-    fun trigger(kind: String, score: Float) {
+    fun trigger(kind: String, score: Float, info: String = "") {
         handler.post {
             if (released) return@post
             val now = lastPtsUs
@@ -123,11 +124,11 @@ class ClipRecorder(
                 pending = Pending(
                     kind, System.currentTimeMillis(), now,
                     startUs = now - preUs, endUs = now + postUs,
-                    bestUs = now, bestScore = score
+                    bestUs = now, bestScore = score, info = info
                 )
             } else {
                 p.endUs = maxOf(p.endUs, minOf(now + postUs, p.firstUs + MAX_CLIP_US))
-                if (score > p.bestScore) { p.bestScore = score; p.bestUs = now }
+                if (score > p.bestScore) { p.bestScore = score; p.bestUs = now; p.info = info }
             }
         }
     }
@@ -237,7 +238,8 @@ class ClipRecorder(
             kind = pend.kind,
             video = videoUri.toString(),
             photo = photoUri?.toString(),
-            seconds = lastRel / 1_000_000f
+            seconds = lastRel / 1_000_000f,
+            info = pend.info
         )
         EventLog.append(ctx, event)
         listener.onClipSaved(event)

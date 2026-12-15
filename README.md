@@ -11,6 +11,10 @@ streak or a lightning flash. Everything else is thrown away.
 - **Meteor mode** fires on a small bright streak, or on a blob that moves fast in a steady
   direction. Slow movers such as planes and satellites, and whole-sky changes, are ignored.
 - **Lightning mode** fires when a large share of the sky brightens at once.
+- **Meteor stills mode** reads RAW frames straight from the sensor (no smoothing, no 8-bit squeeze),
+  checks each for a new straight streak, and saves only those frames as DNG plus a brightened JPEG.
+- A small brightening of the whole frame (a porch light coming on) is treated as a lighting change,
+  not a meteor.
 - On a trigger it saves a clip from a few seconds before to a few seconds after to
   `Movies/FlashCatch`, plus the brightest frame as a photo in `Pictures/FlashCatch`.
   Triggers that overlap are merged into one clip (60 second cap).
@@ -20,7 +24,7 @@ streak or a lightning flash. Everything else is thrown away.
 | Button | What it does |
 | --- | --- |
 | ARM / STOP | Start or stop saving triggered clips. The preview runs either way. |
-| Mode | Switch between Meteor and Lightning. |
+| Mode | Cycle Meteor (video), Stills (RAW), and Lightning. |
 | Save now | Save a clip right now. Handy for testing. |
 | Mask | Drag boxes over trees, roofs, or lights so changes there are ignored. Tap a box to remove it. |
 | Normal / Red / Dark | Cycles the screen: normal, red night-vision mode, then fully dark. Detections still flash a red box when dark. |
@@ -38,6 +42,9 @@ streak or a lightning flash. Everything else is thrown away.
    Keep 1/30 for lightning.
 5. Use Mask on anything that moves or blinks: trees in wind, a neighbor's porch light, the horizon.
 6. Keep the app on screen. Leaving the app or pressing the power button stops the camera.
+
+For tuning, each trigger can save a snapshot of exactly what the detector saw to
+`Pictures/FlashCatch/Diagnostics`, and the Log screen can share the trigger details as text.
 
 The app also stops on its own when the battery hits your cutoff while unplugged, or if the phone
 gets too hot. Clips already captured are kept.

@@ -58,6 +58,26 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("batteryStop", 15)
         set(v) = sp.edit().putInt("batteryStop", v).apply()
 
+    /** Meteor stills mode (RAW frames) instead of video. */
+    var stills: Boolean
+        get() = sp.getBoolean("stills", false)
+        set(v) = sp.edit().putBoolean("stills", v).apply()
+
+    /** Stills exposure in milliseconds. */
+    var stillsMs: Int
+        get() = sp.getInt("stillsMs", 500)
+        set(v) = sp.edit().putInt("stillsMs", v).apply()
+
+    /** Ask the camera for less noise smoothing and no sharpening. */
+    var lowNr: Boolean
+        get() = sp.getBoolean("lowNr", true)
+        set(v) = sp.edit().putBoolean("lowNr", v).apply()
+
+    /** Save a snapshot of what the detector saw each time it fires. */
+    var diagnostics: Boolean
+        get() = sp.getBoolean("diagnostics", true)
+        set(v) = sp.edit().putBoolean("diagnostics", v).apply()
+
     /** Mask rectangles in normalized screen coordinates. */
     var maskRects: List<RectF>
         get() {
@@ -74,6 +94,9 @@ class Prefs(ctx: Context) {
 
     /** How many times its own noise a cell must brighten. Sensitivity 100 -> 3, 1 -> 9. */
     fun sigmaK(): Float = 9f - (sensitivity.coerceIn(1, 100) - 1) * (6f / 99f)
+
+    /** Smallest brightness jump (0-255 levels) that can count in video. Sensitivity 100 -> 3, 1 -> 12. */
+    fun minJump(): Float = 12f - (sensitivity.coerceIn(1, 100) - 1) * (9f / 99f)
 
     fun minCells(): Int = 1 + minSize.coerceIn(1, 100) / 10
 

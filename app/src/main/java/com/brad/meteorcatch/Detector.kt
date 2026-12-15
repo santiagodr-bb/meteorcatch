@@ -6,17 +6,17 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Finds sudden brightening in a fine luma grid (one cell = 2x2 pixels of the analysis frame).
+ * Finds sudden brightening in a fine brightness grid.
  *
  * Each cell keeps its own running background and its own noise level. A cell is "hot" when it
- * brightens by more than [sigmaK] times its usual noise, so busy spots (twinkling stars, sensor
- * noise) need a bigger jump than calm dark sky. Small cells keep thin, faint streaks from being
- * averaged away.
+ * brightens by more than [sigmaK] times its usual noise AND by at least [minJump] levels, so
+ * busy spots (twinkling stars, sensor noise) need a bigger jump than calm dark sky, and nothing
+ * below a real minimum brightness change counts.
  *
  * Lightning mode fires when a large share of the sky brightens at once.
- * Meteor mode ignores whole-sky changes and fires on a small hot blob that is either a long
- * thin streak in one frame (long exposures), or a blob that moves fast in a steady direction
- * across frames (short exposures).
+ * Meteor mode first removes any small brightening of the whole frame (a porch light, thin cloud
+ * catching light) and then looks for either a straight, thin, unbroken streak in one frame, or
+ * (at short exposures only) a dot moving forward along a straight line across 4+ frames.
  */
 class Detector(val gw: Int, val gh: Int) {
 
@@ -27,12 +27,23 @@ class Detector(val gw: Int, val gh: Int) {
         val score: Float,
         val hotCells: Int,
         /** Normalized l, t, r, b of the detection in image coordinates, or null. */
-        val box: FloatArray?
+        val box: FloatArray?,
+        /** "streak", "motion" or "flash" when triggered. */
+        val reason: String = "",
+        /** Streak length in pixels of a 1280-wide frame. */
+        val lengthPx: Int = 0,
+        /** Average brightness jump of the detected cells. */
+        val meanJump: Float = 0f,
+        val cells: Int = 0,
+        /** Brightness shift of the whole frame that was removed this frame. */
+        val shift: Float = 0f
     )
 
     @Volatile var mode = Kind.METEOR
     /** How many times its own noise a cell must brighten to count as hot. Lower = more sensitive. */
     @Volatile var sigmaK = 4.5f
+    /** Smallest brightness jump that can ever count, in the input's brightness units. */
+    @Volatile var minJump = 5f
     /** Meteor: smallest blob in cells. */
     @Volatile var minCells = 3
     /** Lightning: share of unmasked sky that must brighten. */
@@ -53,6 +64,7 @@ class Detector(val gw: Int, val gh: Int) {
     private val bg = FloatArray(n)
     private val vr = FloatArray(n)
     private val cur = FloatArray(n)
+    private val dd = FloatArray(n)
     private val hot = BooleanArray(n)
     private val seen = BooleanArray(n)
     private val queue = IntArray(n)
@@ -72,14 +84,24 @@ class Detector(val gw: Int, val gh: Int) {
     /** Re-learn the background on the next frame (after setting changes, arming, zoom, etc). */
     fun reset() { resetRequested = true }
 
+    /** Video path: an 8-bit luma plane, averaged into the grid here. */
     fun process(plane: ByteBuffer, rowStride: Int, w: Int, h: Int, tsNs: Long): Result {
+        downsample(plane, rowStride, w, h)
+        return analyze(tsNs)
+    }
+
+    /** Stills path: a grid already filled by the caller (gw * gh values). */
+    fun processGrid(values: FloatArray, tsNs: Long): Result {
+        System.arraycopy(values, 0, cur, 0, n)
+        return analyze(tsNs)
+    }
+
+    private fun analyze(tsNs: Long): Result {
         if (resetRequested) {
             resetRequested = false
             frames = 0
             clearTrack()
         }
-        downsample(plane, rowStride, w, h)
-
         if (frames == 0) {
             System.arraycopy(cur, 0, bg, 0, n)
             java.util.Arrays.fill(vr, 4f)
@@ -94,12 +116,29 @@ class Detector(val gw: Int, val gh: Int) {
 
         val m = mask
         val k = sigmaK
+        val floor = max(0.5f, minJump)
+
+        // Whole-frame brightness shift, measured on calm cells only (meteor mode). In lightning
+        // mode the whole-frame change is the signal, so it is left in.
+        var shift = 0f
+        if (mode == Kind.METEOR && !warm) {
+            var sum = 0.0
+            var cnt = 0
+            for (i in 0 until n) {
+                if (m[i]) continue
+                val d = cur[i] - bg[i]
+                if (abs(d) < 3f * sqrt(vr[i]) + floor) { sum += d; cnt++ }
+            }
+            if (cnt > 0) shift = (sum / cnt).toFloat()
+        }
+
         var hotCount = 0
         var unmasked = 0
         var sumD = 0f
         for (i in 0 until n) {
-            val d = cur[i] - bg[i]
-            val thr = max(FLOOR, k * sqrt(vr[i]))
+            val d = cur[i] - bg[i] - shift
+            dd[i] = d
+            val thr = max(floor, k * sqrt(vr[i]))
             val isHot = !m[i] && d > thr && !warm
             hot[i] = isHot
             if (!m[i]) unmasked++
@@ -107,40 +146,41 @@ class Detector(val gw: Int, val gh: Int) {
                 hotCount++
                 sumD += d
                 // Adapt slowly so a meteor does not erase itself; leave the noise estimate alone.
-                bg[i] += 0.02f * d
+                bg[i] += shift + 0.02f * d
             } else {
-                bg[i] += 0.06f * d
+                bg[i] += shift + 0.06f * d
                 vr[i] += (if (warm) 0.15f else 0.03f) * (d * d - vr[i])
             }
         }
 
         if (warm || unmasked == 0) {
             clearTrack()
-            return Result(false, 0f, hotCount, null)
+            return Result(false, 0f, hotCount, null, shift = shift)
         }
 
         val frac = hotCount.toFloat() / unmasked
 
         if (mode == Kind.LIGHTNING) {
-            return if (frac >= minAreaFrac) Result(true, sumD, hotCount, null)
+            return if (frac >= minAreaFrac)
+                Result(true, sumD, hotCount, null, "flash", meanJump = sumD / max(1, hotCount), cells = hotCount)
             else Result(false, 0f, hotCount, null)
         }
 
-        // Meteor mode. A big global change (lightning, headlights, exposure shift) is not a meteor.
+        // Meteor mode. A big change across the frame (headlights, exposure jump) is not a meteor.
         if (frac > 0.05f) {
             clearTrack()
-            return Result(false, 0f, hotCount, null)
+            return Result(false, 0f, hotCount, null, shift = shift)
         }
 
         val gapNs = max(TRACK_GAP_NS, frameNs * 5 / 2)
         val blob = largestBlob() ?: run {
             expireTrack(tsNs, gapNs)
-            return Result(false, 0f, hotCount, null)
+            return Result(false, 0f, hotCount, null, shift = shift)
         }
         val maxCells = max(60, n / 40)
         if (blob.size < minCells || blob.size > maxCells) {
             expireTrack(tsNs, gapNs)
-            return Result(false, 0f, hotCount, null)
+            return Result(false, 0f, hotCount, null, shift = shift)
         }
 
         val box = floatArrayOf(
@@ -148,10 +188,13 @@ class Detector(val gw: Int, val gh: Int) {
             (blob.maxX + 1).toFloat() / gw, (blob.maxY + 1).toFloat() / gh
         )
 
-        // 1) A long thin streak inside one frame.
-        val streak = blob.length >= minStreak && blob.elongation >= 3f
+        // 1) A straight, thin, unbroken streak inside one frame that is clearly above the floor.
+        val streak = blob.length >= minStreak && blob.elongation >= 3f &&
+            blob.coverage >= 0.75f && blob.width <= 2f && blob.meanJump >= 1.5f * floor
 
-        // 2) A blob moving fast in a steady direction over several frames.
+        // 2) At short exposures (1/15 s and faster) only: a dot seen at least 4 times, always
+        //    moving forward along one straight line. At longer exposures a meteor already shows
+        //    as a streak, and random noise specks can fake a moving dot.
         expireTrack(tsNs, gapNs)
         trackX.add(blob.cx); trackY.add(blob.cy); trackT.add(tsNs)
         if (trackX.size > 2) {
@@ -165,9 +208,6 @@ class Detector(val gw: Int, val gh: Int) {
         }
         while (trackX.size > 8) { trackX.removeAt(0); trackY.removeAt(0); trackT.removeAt(0) }
 
-        // Motion only counts at short exposures (1/15 s and faster). At longer exposures a meteor
-        // already shows as a streak inside one frame, and random noise specks can fake a moving dot.
-        // The dot must be seen at least 4 times, always moving forward along one straight line.
         var moving = false
         if (frameNs <= 85_000_000L && trackX.size >= 4) {
             val last = trackX.size - 1
@@ -186,8 +226,14 @@ class Detector(val gw: Int, val gh: Int) {
             }
         }
 
-        return if (streak || moving) Result(true, blob.sumD, hotCount, box)
-        else Result(false, 0f, hotCount, box)
+        return if (streak || moving) Result(
+            true, blob.sumD, hotCount, box,
+            reason = if (streak) "streak" else "motion",
+            lengthPx = (blob.length / cellsPerPx).toInt(),
+            meanJump = blob.meanJump,
+            cells = blob.size,
+            shift = shift
+        ) else Result(false, 0f, hotCount, box, shift = shift)
     }
 
     private fun downsample(plane: ByteBuffer, rowStride: Int, w: Int, h: Int) {
@@ -227,7 +273,12 @@ class Detector(val gw: Int, val gh: Int) {
     private class Blob(
         val size: Int, val cx: Float, val cy: Float, val sumD: Float,
         val minX: Int, val minY: Int, val maxX: Int, val maxY: Int,
-        val length: Float, val elongation: Float
+        val length: Float, val elongation: Float,
+        /** Share of the streak's length that has hot cells (1 = no gaps). */
+        val coverage: Float,
+        /** Spread across the streak, in cells. */
+        val width: Float,
+        val meanJump: Float
     )
 
     private fun largestBlob(): Blob? {
@@ -249,7 +300,7 @@ class Detector(val gw: Int, val gh: Int) {
         for (q in 0 until size) {
             val i = queue[q]
             val x = i % gw; val y = i / gw
-            sx += x; sy += y; sumD += max(0f, cur[i] - bg[i])
+            sx += x; sy += y; sumD += max(0f, dd[i])
             if (x < minX) minX = x; if (y < minY) minY = y
             if (x > maxX) maxX = x; if (y > maxY) maxY = y
         }
@@ -265,10 +316,32 @@ class Detector(val gw: Int, val gh: Int) {
         val disc = sqrt(max(0f, (xx - yy) * (xx - yy) / 4f + xy * xy))
         val l1 = tr / 2f + disc
         val l2 = max(tr / 2f - disc, 1f / 12f) // a single cell row still has width 1
+
+        // Direction of the long axis, then how much of its length is actually filled.
+        var vx: Float
+        var vy: Float
+        if (abs(xy) > 1e-6f) { vx = xy; vy = l1 - xx } else if (xx >= yy) { vx = 1f; vy = 0f } else { vx = 0f; vy = 1f }
+        val nv = sqrt(vx * vx + vy * vy)
+        vx /= nv; vy /= nv
+        var pMin = Int.MAX_VALUE
+        var pMax = Int.MIN_VALUE
+        val bins = HashSet<Int>()
+        for (q in 0 until size) {
+            val i = queue[q]
+            val p = Math.round(((i % gw) - cx) * vx + ((i / gw) - cy) * vy)
+            bins.add(p)
+            if (p < pMin) pMin = p
+            if (p > pMax) pMax = p
+        }
+        val coverage = bins.size.toFloat() / (pMax - pMin + 1)
+
         return Blob(
             size, cx, cy, sumD, minX, minY, maxX, maxY,
             length = sqrt(12f * l1),
-            elongation = sqrt(l1 / l2)
+            elongation = sqrt(l1 / l2),
+            coverage = coverage,
+            width = sqrt(l2),
+            meanJump = sumD / size
         )
     }
 
@@ -307,8 +380,6 @@ class Detector(val gw: Int, val gh: Int) {
     }
 
     companion object {
-        /** Never treat a jump smaller than this many brightness levels as hot. */
-        const val FLOOR = 2f
         const val TRACK_GAP_NS = 200_000_000L
     }
 }

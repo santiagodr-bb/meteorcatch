@@ -44,6 +44,11 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private lateinit var prefs: Prefs
     private lateinit var camera: CameraController
     private var cfg: CameraController.Config? = null
+    private lateinit var stills: StillsCamera
+    private var stillsActive = false
+    @Volatile private var diagOn = true
+    private var lastDiagMs = 0L
+    private val diagExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var recorder: ClipRecorder? = null
     @Volatile private var detector: Detector? = null
 
@@ -88,6 +93,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         prefs = Prefs(this)
         camera = CameraController(this, this)
+        stills = StillsCamera(this, stillsListener)
+        diagOn = prefs.diagnostics
         cfg = try { CameraController.pick(this) } catch (_: Exception) { null }
 
         buildUi()
@@ -128,6 +135,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         super.onDestroy()
         stopCamera()
         camera.shutdown()
+        stills.shutdown()
+        diagExec.shutdown()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -159,6 +168,10 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         val c = cfg ?: return
         orientationHint = computeOrientationHint(c.sensorOrientation)
         flip = orientationHint == 180
+        if (useStills()) {
+            startStills(c)
+            return
+        }
 
         val rec = try {
             ClipRecorder(this, c.videoSize.width, c.videoSize.height, prefs.fps, orientationHint, this)
@@ -184,7 +197,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         running = false
         armed = false
         detector = null
-        camera.close()
+        if (stillsActive) {
+            stills.detector = null
+            stills.armed = false
+            stills.close()
+            stillsActive = false
+        } else {
+            camera.close()
+        }
         recorder?.release()
         recorder = null
         refreshButtons()
@@ -200,7 +220,89 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private fun requestSettings(): CameraController.RequestSettings {
         val c = cfg
         val iso = if (prefs.iso > 0) prefs.iso else c?.defaultIso() ?: 800
-        return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity, prefs.zoom)
+        return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity, prefs.zoom, prefs.lowNr)
+    }
+
+    private fun useStills(): Boolean =
+        prefs.stills && prefs.mode == Detector.Kind.METEOR && cfg?.rawSize != null
+
+    private fun startStills(c: CameraController.Config) {
+        val raw = c.rawSize ?: return
+        stillsActive = true
+        val d = Detector(raw.width / 8, raw.height / 8)
+        applyDetectorSettings(d)
+        detector = d
+        stills.detector = d
+        stills.orientationHint = orientationHint
+        stills.settingsInfo = settingsSummary()
+        stills.open(c, surfaceView.holder.surface) { stillsSettings() }
+        running = true
+        refreshButtons()
+    }
+
+    private fun stillsSettings(): StillsCamera.Settings {
+        val r = requestSettings()
+        return StillsCamera.Settings(prefs.stillsMs, r.iso, prefs.focusInfinity, prefs.zoom, prefs.lowNr)
+    }
+
+    /** Send the current exposure, ISO, focus, zoom and noise settings to whichever camera is running. */
+    private fun pushCameraSettings() {
+        if (stillsActive) {
+            stills.settingsInfo = settingsSummary()
+            stills.applySettings(stillsSettings())
+        } else {
+            camera.applySettings(requestSettings())
+        }
+    }
+
+    /** Short settings summary added to every log entry. */
+    private fun settingsSummary(): String {
+        val iso = requestSettings().iso
+        val exp = when {
+            stillsActive -> StillsCamera.label(prefs.stillsMs)
+            prefs.nightBoost -> "1/${prefs.fps} s"
+            else -> "auto ${prefs.fps} fps"
+        }
+        return "$exp · ISO $iso · sens ${prefs.sensitivity}" + (if (prefs.lowNr) " · low NR" else "")
+    }
+
+    private val stillsListener = object : StillsCamera.Listener {
+        override fun onStillFrame(res: Detector.Result) {
+            lastHot = res.hotCells
+            if (res.triggered && armed) {
+                val box = res.box?.let {
+                    if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
+                    else RectF(it[0], it[1], it[2], it[3])
+                }
+                ui.post { overlay.showDetection(box) }
+            }
+        }
+
+        override fun onStillSaved(e: EventLog.Event) = onClipSaved(e)
+
+        override fun onStillsError(msg: String) {
+            ui.post { showMessage(msg, 15_000) }
+        }
+    }
+
+    /** Copy the analysis frame now (the camera reuses it), then save it in the background. */
+    private fun saveDiagnostic(buf: java.nio.ByteBuffer, rowStride: Int, w: Int, h: Int, box: FloatArray?, info: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDiagMs < 5_000) return
+        lastDiagMs = now
+        val y = ByteArray(w * h)
+        val lim = buf.limit()
+        for (r in 0 until h) {
+            val start = r * rowStride
+            val len = minOf(w, lim - start)
+            if (len <= 0) break
+            buf.position(start)
+            buf.get(y, r * w, len)
+        }
+        val ctx = applicationContext
+        diagExec.execute {
+            try { Diagnostics.save(ctx, y, w, h, box, info) } catch (_: Exception) {}
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -219,7 +321,9 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         d.sigmaK = prefs.sigmaK()
         d.minCells = prefs.minCells()
         d.minAreaFrac = prefs.minAreaFrac()
+        d.minJump = if (stillsActive) 1f else prefs.minJump()
         d.mask = buildMask(d)
+        if (stillsActive) stills.settingsInfo = settingsSummary()
     }
 
     private fun setZoom(z: Float) {
@@ -227,7 +331,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         val nz = z.coerceIn(range.lower, range.upper)
         if (kotlin.math.abs(nz - prefs.zoom) < 0.01f) return
         prefs.zoom = nz
-        camera.applySettings(requestSettings())
+        pushCameraSettings()
         detector?.reset()
         updateStatus()
     }
@@ -253,7 +357,10 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         lastHot = res.hotCells
         if (res.triggered && armed) {
             val kind = if (d.mode == Detector.Kind.LIGHTNING) "lightning" else "meteor"
-            recorder?.trigger(kind, res.score)
+            val info = "${res.reason} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
+                "${res.cells} cells · ${settingsSummary()}"
+            recorder?.trigger(kind, res.score, info)
+            if (diagOn) saveDiagnostic(plane.buffer, plane.rowStride, image.width, image.height, res.box, info)
             val box = res.box?.let {
                 if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
                 else RectF(it[0], it[1], it[2], it[3])
@@ -269,7 +376,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     override fun onClipSaved(e: EventLog.Event) {
         ui.post {
             if (e.session == sessionId) savedCount++
-            showMessage("Saved ${e.kind} clip (${"%.1f".format(e.seconds)} s)", 4_000)
+            if (e.video.isEmpty()) showMessage("Saved ${e.kind} photo", 4_000)
+            else showMessage("Saved ${e.kind} clip (${"%.1f".format(e.seconds)} s)", 4_000)
         }
     }
 
@@ -289,10 +397,13 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             sessionId = System.currentTimeMillis()
             savedCount = 0
             recorder?.sessionId = sessionId
+            stills.sessionId = sessionId
             detector?.reset()
             armed = true
+            stills.armed = true
         } else {
             armed = false
+            stills.armed = false
             recorder?.flush()
         }
         refreshButtons()
@@ -337,14 +448,19 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     private fun updateStatus() {
         lastUiUpdate = SystemClock.uptimeMillis()
-        val modeName = if (prefs.mode == Detector.Kind.LIGHTNING) "LIGHTNING" else "METEOR"
+        val modeName = when {
+            prefs.mode == Detector.Kind.LIGHTNING -> "LIGHTNING"
+            useStills() -> "METEOR STILLS (RAW)"
+            else -> "METEOR"
+        }
         val head = when {
             armed -> "● ARMED · $modeName"
             running -> "○ Watching, not armed · $modeName"
             else -> "○ Camera stopped"
         }
         val c = cfg
-        val exposure = if (prefs.nightBoost && c?.manualSensor == true) {
+        val exposure = if (useStills()) "${StillsCamera.label(prefs.stillsMs)} · ISO ${requestSettings().iso}"
+        else if (prefs.nightBoost && c?.manualSensor == true) {
             val iso = requestSettings().iso
             "1/${prefs.fps}s · ISO $iso"
         } else "Auto exposure · ${prefs.fps} fps"
@@ -403,15 +519,26 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         buttonColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         armBtn = addButton("ARM") { setArmed(!armed) }
         modeBtn = addButton("MODE") {
-            prefs.mode = if (prefs.mode == Detector.Kind.METEOR) Detector.Kind.LIGHTNING else Detector.Kind.METEOR
-            detector?.let { applyDetectorSettings(it); it.reset() }
+            // Meteor video -> Meteor stills (if the camera has RAW) -> Lightning -> Meteor video
+            val rawOk = cfg?.rawSize != null
+            when {
+                prefs.mode == Detector.Kind.METEOR && !prefs.stills && rawOk -> prefs.stills = true
+                prefs.mode == Detector.Kind.METEOR -> {
+                    prefs.stills = false
+                    prefs.mode = Detector.Kind.LIGHTNING
+                }
+                else -> prefs.mode = Detector.Kind.METEOR
+            }
+            if (useStills() != stillsActive) restartCamera()
+            else detector?.let { applyDetectorSettings(it); it.reset() }
             refreshButtons(); updateStatus()
             if (settingsScroll.visibility == View.VISIBLE) buildSettings()
         }
         saveBtn = addButton("SAVE NOW") {
             if (running) {
-                recorder?.trigger("manual", 0f)
-                showMessage("Saving a manual clip...", 4_000)
+                if (stillsActive) stills.forceSave = true
+                else recorder?.trigger("manual", 0f, "manual save · ${settingsSummary()}")
+                showMessage("Saving...", 4_000)
             }
         }
         maskBtn = addButton("MASK") {
@@ -482,7 +609,11 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private fun refreshButtons() {
         if (!::armBtn.isInitialized) return
         armBtn.text = if (armed) "STOP" else "ARM"
-        modeBtn.text = if (prefs.mode == Detector.Kind.LIGHTNING) "Mode: Lightning" else "Mode: Meteor"
+        modeBtn.text = when {
+            prefs.mode == Detector.Kind.LIGHTNING -> "Mode: Lightning"
+            useStills() -> "Mode: Stills"
+            else -> "Mode: Meteor"
+        }
         saveBtn.text = "Save now"
         maskBtn.text = if (overlay.editing) "Mask: done" else "Mask"
         darkBtn.text = when (darkLevel) { 1 -> "Red mode"; 2 -> "Screen dark"; else -> "Normal view" }
@@ -559,6 +690,32 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         box.addView(heading("Camera"))
         box.addView(note("Exposure per frame. Longer exposures gather more light, so fainter meteors show up, " +
             "but the video gets choppier. Use 1/30 for lightning."))
+        if (useStills() && c != null) {
+            box.addView(note("Stills mode reads the sensor's RAW data directly, with no smoothing. Only frames " +
+                "with a new streak are saved, as a DNG (full RAW) plus a brightened JPEG."))
+            val sRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (ms in StillsCamera.exposureChoices(c)) {
+                val b = Button(this).apply {
+                    text = StillsCamera.label(ms)
+                    isAllCaps = false
+                    textSize = 12f
+                    setOnClickListener {
+                        if (prefs.stillsMs != ms) {
+                            prefs.stillsMs = ms
+                            pushCameraSettings()
+                            detector?.reset()
+                            buildSettings()
+                        }
+                    }
+                }
+                styleButton(b, prefs.stillsMs == ms)
+                sRow.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    rightMargin = dp(6)
+                })
+            }
+            box.addView(sRow)
+        }
+        if (!useStills()) {
         val longOk = c?.manualSensor == true && prefs.nightBoost
         val rates = if (longOk) intArrayOf(30, 15, 8, 4, 2) else intArrayOf(30, 15)
         val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -581,22 +738,23 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             })
         }
         box.addView(fpsRow)
+        }
 
         if (c?.manualSensor == true) {
-            box.addView(toggle("Night boost (manual exposure)", prefs.nightBoost) {
+            if (!useStills()) box.addView(toggle("Night boost (manual exposure)", prefs.nightBoost) {
                 prefs.nightBoost = it
                 if (!it && prefs.fps < 15) {
                     // Long exposures need manual mode.
                     prefs.fps = 15
                     restartCamera()
                 } else {
-                    camera.applySettings(requestSettings())
+                    pushCameraSettings()
                     detector?.reset()
                 }
                 buildSettings()
             })
             val range = c.isoRange
-            if (prefs.nightBoost && range != null) {
+            if ((prefs.nightBoost || useStills()) && range != null) {
                 val lo = ln(range.lower.toDouble())
                 val hi = ln(range.upper.toDouble())
                 fun toIso(p: Int) = exp(lo + (hi - lo) * p / 100.0).roundToInt()
@@ -604,7 +762,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                 val current = requestSettings().iso
                 box.addView(slider(0, 100, toPos(current), { "ISO ${toIso(it)}" }) {
                     prefs.iso = toIso(it)
-                    camera.applySettings(requestSettings())
+                    pushCameraSettings()
                     detector?.reset()
                 })
             }
@@ -615,7 +773,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         if (c?.canFocusInfinity == true) {
             box.addView(toggle("Lock focus at infinity", prefs.focusInfinity) {
                 prefs.focusInfinity = it
-                camera.applySettings(requestSettings())
+                pushCameraSettings()
             })
         }
 
@@ -628,6 +786,19 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                 setOnClickListener { setZoom(1f) }
             })
         }
+
+        box.addView(heading("Detection"))
+        box.addView(toggle("Less noise smoothing (recommended)", prefs.lowNr) {
+            prefs.lowNr = it
+            pushCameraSettings()
+            detector?.reset()
+        })
+        box.addView(toggle("Save a snapshot of each trigger", prefs.diagnostics) {
+            prefs.diagnostics = it
+            diagOn = it
+        })
+        box.addView(note("Snapshots show exactly what the detector saw, saved to Pictures/FlashCatch/Diagnostics. " +
+            "Log has a Share button for the trigger details."))
 
         box.addView(heading("Power"))
         box.addView(slider(5, 50, prefs.batteryStop, { "Stop at battery: $it%" }) { prefs.batteryStop = it })

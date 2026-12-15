@@ -45,6 +45,11 @@ class LogActivity : Activity() {
             setTextColor(Color.WHITE)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         top.addView(Button(this).apply {
+            text = "Share log"
+            isAllCaps = false
+            setOnClickListener { shareLog() }
+        })
+        top.addView(Button(this).apply {
             text = "Clear log"
             isAllCaps = false
             setOnClickListener {
@@ -115,7 +120,10 @@ class LogActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, dp(6))
-            setOnClickListener { open(Uri.parse(e.video), "video/*") }
+            setOnClickListener {
+                if (e.video.isNotEmpty()) open(Uri.parse(e.video), "video/*")
+                else e.photo?.let { open(Uri.parse(it), "image/*") }
+            }
         }
         val thumb = ImageView(this).apply {
             setBackgroundColor(Color.rgb(30, 30, 36))
@@ -124,7 +132,8 @@ class LogActivity : Activity() {
         row.addView(thumb, LinearLayout.LayoutParams(dp(160), dp(90)))
         val kind = e.kind.replaceFirstChar { it.uppercase() }
         val label = TextView(this)
-        label.text = "$kind · ${timeFmt.format(Date(e.time))}\n${(e.seconds * 10).roundToInt() / 10f} s clip"
+        val what = if (e.video.isEmpty()) "still photo" else "${(e.seconds * 10).roundToInt() / 10f} s clip"
+        label.text = "$kind · ${timeFmt.format(Date(e.time))}\n$what" + (if (e.info.isNotEmpty()) "\n${e.info}" else "")
         label.setTextColor(Color.WHITE)
         label.textSize = 14f
         label.setPadding(dp(14), 0, 0, 0)
@@ -154,6 +163,28 @@ class LogActivity : Activity() {
                 setDataAndType(uri, type)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             })
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Send the log as plain text (to email, a chat, or Claude) for tuning. */
+    private fun shareLog() {
+        val events = EventLog.readAll(this).sortedByDescending { it.time }.take(300)
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        val text = buildString {
+            append("FlashCatch log, newest first\n")
+            for (e in events) {
+                append(fmt.format(Date(e.time))).append(" · ").append(e.kind)
+                if (e.info.isNotEmpty()) append(" · ").append(e.info)
+                append('\n')
+            }
+        }
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            startActivity(Intent.createChooser(send, "Share log"))
         } catch (_: Exception) {
         }
     }

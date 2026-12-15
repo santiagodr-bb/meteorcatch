@@ -39,7 +39,13 @@ class CameraController(private val ctx: Context, private val listener: Listener)
         val canFocusInfinity: Boolean,
         val fpsRanges: Array<Range<Int>>,
         val maxFrameNs: Long,
-        val zoomRange: Range<Float>?
+        val zoomRange: Range<Float>?,
+        /** Largest RAW sensor size, or null if the camera has no RAW output. */
+        val rawSize: Size?,
+        /** Average sensor black level, subtracted from RAW values. */
+        val blackLevel: Float,
+        val nrModes: IntArray,
+        val edgeModes: IntArray
     ) {
         fun defaultIso(): Int = isoRange?.let { minOf(it.upper, maxOf(it.lower, 3200)) } ?: 800
     }
@@ -118,7 +124,8 @@ class CameraController(private val ctx: Context, private val listener: Listener)
         val nightBoost: Boolean,
         val iso: Int,
         val focusInfinity: Boolean,
-        val zoom: Float
+        val zoom: Float,
+        val lowNr: Boolean
     )
 
     /** Rebuild and apply the repeating request (ISO, exposure, focus). Safe from any thread. */
@@ -159,6 +166,7 @@ class CameraController(private val ctx: Context, private val listener: Listener)
                         b.set(CaptureRequest.CONTROL_ZOOM_RATIO, s.zoom.coerceIn(it.lower, it.upper))
                     }
                 }
+                applyLowNoise(b, cfg, s.lowNr)
                 cs.setRepeatingRequest(b.build(), null, camHandler)
             } catch (e: Exception) {
                 listener.onCameraError("Could not apply camera settings: ${e.message}")
@@ -229,8 +237,31 @@ class CameraController(private val ctx: Context, private val listener: Listener)
                 fpsRanges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray(),
                 maxFrameNs = ch.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 0L,
                 zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-                    ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
+                    ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null,
+                rawSize = if (caps.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW))
+                    map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+                else null,
+                blackLevel = ch.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { p ->
+                    (p.getOffsetForIndex(0, 0) + p.getOffsetForIndex(1, 0) +
+                        p.getOffsetForIndex(0, 1) + p.getOffsetForIndex(1, 1)) / 4f
+                } ?: 64f,
+                nrModes = ch.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0),
+                edgeModes = ch.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
             )
+        }
+
+        /** Less noise smoothing and no sharpening: both turn sensor noise into streak-like blobs. */
+        fun applyLowNoise(b: CaptureRequest.Builder, c: Config, on: Boolean) {
+            if (!on) return
+            val nr = when {
+                c.nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL) -> CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL
+                c.nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_OFF) -> CameraMetadata.NOISE_REDUCTION_MODE_OFF
+                else -> null
+            }
+            nr?.let { b.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+            if (c.edgeModes.contains(CameraMetadata.EDGE_MODE_OFF)) {
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+            }
         }
 
         fun pickFpsRange(ranges: Array<Range<Int>>, fps: Int): Range<Int>? {

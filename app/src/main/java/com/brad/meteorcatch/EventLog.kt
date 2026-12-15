@@ -13,7 +13,9 @@ object EventLog {
         val kind: String,
         val video: String,
         val photo: String?,
-        val seconds: Float
+        val seconds: Float,
+        /** Why it fired and the settings at the time, for tuning. */
+        val info: String = ""
     )
 
     private fun file(ctx: Context) = File(ctx.filesDir, "events.jsonl")
@@ -27,6 +29,7 @@ object EventLog {
             .put("video", e.video)
             .put("photo", e.photo ?: "")
             .put("seconds", e.seconds.toDouble())
+            .put("info", e.info)
         file(ctx).appendText(o.toString() + "\n")
     }
 
@@ -43,7 +46,8 @@ object EventLog {
                     o.optString("kind", "meteor"),
                     o.getString("video"),
                     o.optString("photo").ifBlank { null },
-                    o.optDouble("seconds", 0.0).toFloat()
+                    o.optDouble("seconds", 0.0).toFloat(),
+                    o.optString("info", "")
                 )
             } catch (_: Exception) {
                 null
