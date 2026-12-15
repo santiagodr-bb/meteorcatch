@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import kotlin.math.max
 import kotlin.math.min
@@ -29,6 +30,16 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     /** Called with the new list after every edit. */
     var onMaskChanged: ((List<RectF>) -> Unit)? = null
+
+    /** Called with the pinch scale factor while not editing the mask. */
+    var onZoom: ((Float) -> Unit)? = null
+
+    private val scaler = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            onZoom?.invoke(detector.scaleFactor)
+            return true
+        }
+    })
 
     private var flashBox: RectF? = null
     private var flashWhole = false
@@ -84,7 +95,11 @@ class OverlayView(ctx: Context) : View(ctx) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        if (!editing || width == 0 || height == 0) return false
+        if (!editing) {
+            scaler.onTouchEvent(e)
+            return true
+        }
+        if (width == 0 || height == 0) return false
         val x = (e.x / width).coerceIn(0f, 1f)
         val y = (e.y / height).coerceIn(0f, 1f)
         when (e.actionMasked) {

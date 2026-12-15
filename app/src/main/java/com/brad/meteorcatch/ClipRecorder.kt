@@ -24,8 +24,8 @@ import java.util.concurrent.Executors
 /**
  * Encodes the camera feed to H.264 all the time, but only keeps the last few seconds in memory.
  * When [trigger] is called, it waits for the post-trigger seconds, then writes the buffered
- * packets (from just before the trigger to just after) to an MP4 in Movies/MeteorCatch and
- * saves the brightest moment as a JPEG in Pictures/MeteorCatch. Everything else is discarded.
+ * packets (from just before the trigger to just after) to an MP4 in Movies/FlashCatch and
+ * saves the brightest moment as a JPEG in Pictures/FlashCatch. Everything else is discarded.
  */
 class ClipRecorder(
     private val ctx: Context,
@@ -189,7 +189,7 @@ class ClipRecorder(
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, "$name.mp4")
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MeteorCatch")
+            put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/FlashCatch")
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val videoUri = resolver.insert(
@@ -256,7 +256,7 @@ class ClipRecorder(
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "$name.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/MeteorCatch")
+            put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/FlashCatch")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val uri = resolver.insert(

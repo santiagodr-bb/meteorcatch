@@ -170,7 +170,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         rec.postUs = prefs.postSec * 1_000_000L
         recorder = rec
 
-        val d = Detector(c.analysisSize.width / 8, c.analysisSize.height / 8)
+        val d = Detector(c.analysisSize.width / 2, c.analysisSize.height / 2)
         applyDetectorSettings(d)
         detector = d
 
@@ -200,7 +200,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private fun requestSettings(): CameraController.RequestSettings {
         val c = cfg
         val iso = if (prefs.iso > 0) prefs.iso else c?.defaultIso() ?: 800
-        return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity)
+        return CameraController.RequestSettings(prefs.fps, prefs.nightBoost, iso, prefs.focusInfinity, prefs.zoom)
     }
 
     @Suppress("DEPRECATION")
@@ -216,12 +216,20 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     private fun applyDetectorSettings(d: Detector) {
         d.mode = prefs.mode
-        d.threshold = prefs.threshold()
+        d.sigmaK = prefs.sigmaK()
         d.minCells = prefs.minCells()
         d.minAreaFrac = prefs.minAreaFrac()
-        // About 8 cells/s on a 160-cell-wide grid, roughly 4 degrees per second on the main lens.
-        d.minSpeedCellsPerSec = 8f * d.gw / 160f
         d.mask = buildMask(d)
+    }
+
+    private fun setZoom(z: Float) {
+        val range = cfg?.zoomRange ?: return
+        val nz = z.coerceIn(range.lower, range.upper)
+        if (kotlin.math.abs(nz - prefs.zoom) < 0.01f) return
+        prefs.zoom = nz
+        camera.applySettings(requestSettings())
+        detector?.reset()
+        updateStatus()
     }
 
     private fun buildMask(d: Detector): BooleanArray {
@@ -341,11 +349,12 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             "1/${prefs.fps}s · ISO $iso"
         } else "Auto exposure · ${prefs.fps} fps"
         val focus = if (prefs.focusInfinity && c?.canFocusInfinity == true) " · focus ∞" else ""
+        val zoom = if (c?.zoomRange != null) " · ${"%.1f".format(prefs.zoom)}x" else ""
         val power = if (plugged) "Battery $batteryPct% (charging)" else "Battery $batteryPct%"
         val sb = StringBuilder()
         sb.append(head).append('\n')
         sb.append("Saved: $savedCount · Noise: $lastHot cells · $power").append('\n')
-        sb.append(exposure).append(focus)
+        sb.append(exposure).append(focus).append(zoom)
         val m = message
         if (m != null && SystemClock.uptimeMillis() < messageUntil) sb.append('\n').append(m)
         status.text = sb.toString()
@@ -371,6 +380,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
                 prefs.maskRects = list
                 detector?.let { it.mask = buildMask(it) }
             }
+            onZoom = { f -> setZoom(prefs.zoom * f) }
         }
         val match = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         frame.addView(surfaceView, match)
@@ -547,11 +557,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         })
 
         box.addView(heading("Camera"))
-        box.addView(note("Lower frame rates expose each frame longer, so fainter meteors show up."))
+        box.addView(note("Exposure per frame. Longer exposures gather more light, so fainter meteors show up, " +
+            "but the video gets choppier. Use 1/30 for lightning."))
+        val longOk = c?.manualSensor == true && prefs.nightBoost
+        val rates = if (longOk) intArrayOf(30, 15, 8, 4, 2) else intArrayOf(30, 15)
         val fpsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (f in intArrayOf(15, 24, 30)) {
+        for (f in rates) {
             val b = Button(this).apply {
-                text = "$f fps"
+                text = "1/$f"
                 isAllCaps = false
                 textSize = 12f
                 setOnClickListener {
@@ -572,8 +585,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         if (c?.manualSensor == true) {
             box.addView(toggle("Night boost (manual exposure)", prefs.nightBoost) {
                 prefs.nightBoost = it
-                camera.applySettings(requestSettings())
-                detector?.reset()
+                if (!it && prefs.fps < 15) {
+                    // Long exposures need manual mode.
+                    prefs.fps = 15
+                    restartCamera()
+                } else {
+                    camera.applySettings(requestSettings())
+                    detector?.reset()
+                }
                 buildSettings()
             })
             val range = c.isoRange
@@ -597,6 +616,16 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             box.addView(toggle("Lock focus at infinity", prefs.focusInfinity) {
                 prefs.focusInfinity = it
                 camera.applySettings(requestSettings())
+            })
+        }
+
+        if (c?.zoomRange != null) {
+            box.addView(note("Pinch the preview to zoom. Wider views cover more sky, so they catch more meteors."))
+            box.addView(Button(this).apply {
+                text = "Reset zoom to 1x"
+                isAllCaps = false
+                styleButton(this, false)
+                setOnClickListener { setZoom(1f) }
             })
         }
 

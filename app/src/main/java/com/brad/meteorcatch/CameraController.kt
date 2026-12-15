@@ -12,6 +12,7 @@ import android.hardware.camera2.CaptureRequest
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
@@ -36,7 +37,9 @@ class CameraController(private val ctx: Context, private val listener: Listener)
         val isoRange: Range<Int>?,
         val exposureRange: Range<Long>?,
         val canFocusInfinity: Boolean,
-        val fpsRanges: Array<Range<Int>>
+        val fpsRanges: Array<Range<Int>>,
+        val maxFrameNs: Long,
+        val zoomRange: Range<Float>?
     ) {
         fun defaultIso(): Int = isoRange?.let { minOf(it.upper, maxOf(it.lower, 3200)) } ?: 800
     }
@@ -114,7 +117,8 @@ class CameraController(private val ctx: Context, private val listener: Listener)
         val fps: Int,
         val nightBoost: Boolean,
         val iso: Int,
-        val focusInfinity: Boolean
+        val focusInfinity: Boolean,
+        val zoom: Float
     )
 
     /** Rebuild and apply the repeating request (ISO, exposure, focus). Safe from any thread. */
@@ -129,7 +133,8 @@ class CameraController(private val ctx: Context, private val listener: Listener)
                 b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
-                val frameNs = 1_000_000_000L / s.fps
+                val wantNs = 1_000_000_000L / s.fps
+                val frameNs = if (cfg.maxFrameNs > 0) minOf(wantNs, cfg.maxFrameNs) else wantNs
                 if (s.nightBoost && cfg.manualSensor && cfg.isoRange != null && cfg.exposureRange != null) {
                     b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs)
@@ -148,6 +153,11 @@ class CameraController(private val ctx: Context, private val listener: Listener)
                     b.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f)
                 } else {
                     b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    cfg.zoomRange?.let {
+                        b.set(CaptureRequest.CONTROL_ZOOM_RATIO, s.zoom.coerceIn(it.lower, it.upper))
+                    }
                 }
                 cs.setRepeatingRequest(b.build(), null, camHandler)
             } catch (e: Exception) {
@@ -216,7 +226,10 @@ class CameraController(private val ctx: Context, private val listener: Listener)
                 isoRange = ch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE),
                 exposureRange = ch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE),
                 canFocusInfinity = minFocus > 0f,
-                fpsRanges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
+                fpsRanges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray(),
+                maxFrameNs = ch.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 0L,
+                zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
             )
         }
 

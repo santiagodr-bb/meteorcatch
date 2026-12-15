@@ -13,7 +13,7 @@ class Prefs(ctx: Context) {
 
     /** 1..100, higher catches fainter events (and more noise). */
     var sensitivity: Int
-        get() = sp.getInt("sensitivity", 60)
+        get() = sp.getInt("sensitivity", 75)
         set(v) = sp.edit().putInt("sensitivity", v).apply()
 
     /** 1..100. Meteor: minimum streak size. Lightning: minimum share of sky that flashes. */
@@ -29,9 +29,15 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("postSec", 4)
         set(v) = sp.edit().putInt("postSec", v).apply()
 
+    /** Frames per second. The exposure of each frame is about 1/fps seconds. */
     var fps: Int
         get() = sp.getInt("fps", 30)
         set(v) = sp.edit().putInt("fps", v).apply()
+
+    /** Camera zoom ratio (1 = normal, below 1 = ultrawide where the phone has one). */
+    var zoom: Float
+        get() = sp.getFloat("zoom", 1f)
+        set(v) = sp.edit().putFloat("zoom", v).apply()
 
     /** Manual exposure: longest shutter the frame rate allows, fixed ISO. */
     var nightBoost: Boolean
@@ -66,8 +72,8 @@ class Prefs(ctx: Context) {
             "mask", list.joinToString(";") { "${it.left},${it.top},${it.right},${it.bottom}" }
         ).apply()
 
-    /** Brightness jump in levels for the detector. Sensitivity 100 -> 4, 1 -> 40. */
-    fun threshold(): Float = 40f - (sensitivity.coerceIn(1, 100) - 1) * (36f / 99f)
+    /** How many times its own noise a cell must brighten. Sensitivity 100 -> 3, 1 -> 9. */
+    fun sigmaK(): Float = 9f - (sensitivity.coerceIn(1, 100) - 1) * (6f / 99f)
 
     fun minCells(): Int = 1 + minSize.coerceIn(1, 100) / 10
 

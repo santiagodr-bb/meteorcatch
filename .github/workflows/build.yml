@@ -26,21 +26,21 @@ jobs:
       - name: Restore signing key from secrets
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
-        run: echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/meteorcatch.p12"
+        run: echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/signing.p12"
 
       - name: Build
         env:
-          SIGNING_KEYSTORE_PATH: ${{ runner.temp }}/meteorcatch.p12
+          SIGNING_KEYSTORE_PATH: ${{ runner.temp }}/signing.p12
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: gradle --no-daemon assembleRelease
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk MeteorCatch.apk
+        run: cp app/build/outputs/apk/release/app-release.apk FlashCatch.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: MeteorCatch-apk
-          path: MeteorCatch.apk
+          name: FlashCatch-apk
+          path: FlashCatch.apk
 
       # Publish to a "latest" release so the APK can be downloaded straight to the phone.
       - name: Publish latest release
@@ -48,6 +48,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest MeteorCatch.apk \
-            --title "MeteorCatch build ${{ github.run_number }}" \
-            --notes "Open this page on your Pixel, tap MeteorCatch.apk, then install it."
+          gh release create latest FlashCatch.apk \
+            --title "FlashCatch build ${{ github.run_number }}" \
+            --notes "Open this page on your Pixel, tap FlashCatch.apk, then install it."

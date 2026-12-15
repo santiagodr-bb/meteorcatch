@@ -6,14 +6,17 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Finds sudden brightening in a downsampled luma grid.
+ * Finds sudden brightening in a fine luma grid (one cell = 2x2 pixels of the analysis frame).
  *
- * Each camera frame is averaged into a coarse grid (one cell = 8x8 pixels), compared to a
- * slowly adapting background, and cells that got brighter than the threshold become "hot".
+ * Each cell keeps its own running background and its own noise level. A cell is "hot" when it
+ * brightens by more than [sigmaK] times its usual noise, so busy spots (twinkling stars, sensor
+ * noise) need a bigger jump than calm dark sky. Small cells keep thin, faint streaks from being
+ * averaged away.
  *
  * Lightning mode fires when a large share of the sky brightens at once.
  * Meteor mode ignores whole-sky changes and fires on a small hot blob that is either a long
- * thin streak in a single frame, or a blob that moves fast in a steady direction across frames.
+ * thin streak in one frame (long exposures), or a blob that moves fast in a steady direction
+ * across frames (short exposures).
  */
 class Detector(val gw: Int, val gh: Int) {
 
@@ -28,19 +31,27 @@ class Detector(val gw: Int, val gh: Int) {
     )
 
     @Volatile var mode = Kind.METEOR
-    /** Brightness jump (0..255 levels, block averaged) for a cell to count as hot. */
-    @Volatile var threshold = 18f
+    /** How many times its own noise a cell must brighten to count as hot. Lower = more sensitive. */
+    @Volatile var sigmaK = 4.5f
     /** Meteor: smallest blob in cells. */
     @Volatile var minCells = 3
     /** Lightning: share of unmasked sky that must brighten. */
     @Volatile var minAreaFrac = 0.10f
-    /** Meteor: slowest motion that still counts, in grid cells per second. Planes are slower. */
-    @Volatile var minSpeedCellsPerSec = 8f
     /** true = ignore this cell. Replaced wholesale, never mutated in place. */
     @Volatile var mask = BooleanArray(gw * gh)
 
+    /** Grid cells per pixel of a 1280-wide frame, so pixel-based limits work at any grid size. */
+    private val cellsPerPx = gw / 1280f
+    /** Slowest motion that counts as a meteor (planes and satellites are slower). */
+    private val minSpeed = 64f * cellsPerPx
+    /** Shortest single-frame streak that counts. */
+    private val minStreak = 24f * cellsPerPx
+    /** Farther than this between frames means a different object. */
+    private val maxJump = 240f * cellsPerPx
+
     private val n = gw * gh
     private val bg = FloatArray(n)
+    private val vr = FloatArray(n)
     private val cur = FloatArray(n)
     private val hot = BooleanArray(n)
     private val seen = BooleanArray(n)
@@ -48,6 +59,9 @@ class Detector(val gw: Int, val gh: Int) {
     private val acc = IntArray(gw)
     private var rowBuf = ByteArray(0)
     private var frames = 0
+    private var startNs = 0L
+    private var lastNs = 0L
+    private var frameNs = 33_000_000L
 
     private val trackX = ArrayList<Float>()
     private val trackY = ArrayList<Float>()
@@ -55,7 +69,7 @@ class Detector(val gw: Int, val gh: Int) {
 
     @Volatile private var resetRequested = false
 
-    /** Re-learn the background on the next frame (after setting changes, arming, etc). */
+    /** Re-learn the background on the next frame (after setting changes, arming, zoom, etc). */
     fun reset() { resetRequested = true }
 
     fun process(plane: ByteBuffer, rowStride: Int, w: Int, h: Int, tsNs: Long): Result {
@@ -66,26 +80,41 @@ class Detector(val gw: Int, val gh: Int) {
         }
         downsample(plane, rowStride, w, h)
 
-        if (frames == 0) System.arraycopy(cur, 0, bg, 0, n)
+        if (frames == 0) {
+            System.arraycopy(cur, 0, bg, 0, n)
+            java.util.Arrays.fill(vr, 4f)
+            startNs = tsNs
+        } else if (tsNs > lastNs) {
+            frameNs = tsNs - lastNs
+        }
+        lastNs = tsNs
         frames++
+        // Learn the sky for about a second (at least 5 frames) before anything can trigger.
+        val warm = frames < 5 || tsNs - startNs < 1_000_000_000L
 
         val m = mask
-        val thr = threshold
+        val k = sigmaK
         var hotCount = 0
         var unmasked = 0
         var sumD = 0f
         for (i in 0 until n) {
             val d = cur[i] - bg[i]
-            val isHot = !m[i] && d > thr
+            val thr = max(FLOOR, k * sqrt(vr[i]))
+            val isHot = !m[i] && d > thr && !warm
             hot[i] = isHot
             if (!m[i]) unmasked++
-            if (isHot) { hotCount++; sumD += d }
-            // Hot cells adapt slowly so a meteor does not erase itself from the background.
-            val alpha = if (isHot) 0.02f else 0.06f
-            bg[i] += alpha * (cur[i] - bg[i])
+            if (isHot) {
+                hotCount++
+                sumD += d
+                // Adapt slowly so a meteor does not erase itself; leave the noise estimate alone.
+                bg[i] += 0.02f * d
+            } else {
+                bg[i] += 0.06f * d
+                vr[i] += (if (warm) 0.15f else 0.03f) * (d * d - vr[i])
+            }
         }
 
-        if (frames < WARMUP_FRAMES || unmasked == 0) {
+        if (warm || unmasked == 0) {
             clearTrack()
             return Result(false, 0f, hotCount, null)
         }
@@ -103,13 +132,14 @@ class Detector(val gw: Int, val gh: Int) {
             return Result(false, 0f, hotCount, null)
         }
 
-        val blob = largestBlob(thr) ?: run {
-            expireTrack(tsNs)
+        val gapNs = max(TRACK_GAP_NS, frameNs * 5 / 2)
+        val blob = largestBlob() ?: run {
+            expireTrack(tsNs, gapNs)
             return Result(false, 0f, hotCount, null)
         }
         val maxCells = max(60, n / 40)
         if (blob.size < minCells || blob.size > maxCells) {
-            expireTrack(tsNs)
+            expireTrack(tsNs, gapNs)
             return Result(false, 0f, hotCount, null)
         }
 
@@ -119,17 +149,17 @@ class Detector(val gw: Int, val gh: Int) {
         )
 
         // 1) A long thin streak inside one frame.
-        val streak = blob.length >= max(4f, minCells + 2f) && blob.elongation >= 3f
+        val streak = blob.length >= minStreak && blob.elongation >= 3f
 
         // 2) A blob moving fast in a steady direction over several frames.
-        expireTrack(tsNs)
+        expireTrack(tsNs, gapNs)
         trackX.add(blob.cx); trackY.add(blob.cy); trackT.add(tsNs)
         if (trackX.size > 2) {
-            val k = trackX.size - 1
-            val jump = dist(trackX[k - 1], trackY[k - 1], trackX[k], trackY[k])
-            if (jump > MAX_JUMP_CELLS) {
+            val last = trackX.size - 1
+            val jump = dist(trackX[last - 1], trackY[last - 1], trackX[last], trackY[last])
+            if (jump > maxJump) {
                 // Too far to be the same object. Start over from this point.
-                val x = trackX[k]; val y = trackY[k]; val t = trackT[k]
+                val x = trackX[last]; val y = trackY[last]; val t = trackT[last]
                 clearTrack(); trackX.add(x); trackY.add(y); trackT.add(t)
             }
         }
@@ -137,12 +167,12 @@ class Detector(val gw: Int, val gh: Int) {
 
         var moving = false
         if (trackX.size >= 3) {
-            val k = trackX.size - 1
-            val dt = (trackT[k] - trackT[0]) / 1e9f
-            val disp = dist(trackX[0], trackY[0], trackX[k], trackY[k])
-            if (dt > 0f && disp >= 3f && disp / dt >= minSpeedCellsPerSec) {
+            val last = trackX.size - 1
+            val dt = (trackT[last] - trackT[0]) / 1e9f
+            val disp = dist(trackX[0], trackY[0], trackX[last], trackY[last])
+            if (dt > 0f && disp >= minStreak / 2f && disp / dt >= minSpeed) {
                 val ax = trackX[1] - trackX[0]; val ay = trackY[1] - trackY[0]
-                val bx = trackX[k] - trackX[k - 1]; val by = trackY[k] - trackY[k - 1]
+                val bx = trackX[last] - trackX[last - 1]; val by = trackY[last] - trackY[last - 1]
                 val na = sqrt(ax * ax + ay * ay); val nb = sqrt(bx * bx + by * by)
                 // Steady direction: first and latest steps point roughly the same way.
                 moving = na < 0.3f || nb < 0.3f || (ax * bx + ay * by) / (na * nb) > 0.5f
@@ -156,6 +186,7 @@ class Detector(val gw: Int, val gh: Int) {
     private fun downsample(plane: ByteBuffer, rowStride: Int, w: Int, h: Int) {
         val bw = w / gw
         val bh = h / gh
+        val step = if (bw >= 4) 2 else 1
         if (rowBuf.size < w) rowBuf = ByteArray(w)
         val limit = plane.limit()
         for (gy in 0 until gh) {
@@ -173,13 +204,13 @@ class Detector(val gw: Int, val gh: Int) {
                     var s = 0
                     var x = gx * bw
                     val xEnd = minOf((gx + 1) * bw, len)
-                    while (x < xEnd) { s += rowBuf[x].toInt() and 0xFF; x += 2 }
+                    while (x < xEnd) { s += rowBuf[x].toInt() and 0xFF; x += step }
                     acc[gx] += s
                 }
                 rows++
-                y += 2
+                y += step
             }
-            val perRow = (bw + 1) / 2
+            val perRow = (bw + step - 1) / step
             val count = max(1, rows * perRow)
             val base = gy * gw
             for (gx in 0 until gw) cur[base + gx] = acc[gx].toFloat() / count
@@ -192,7 +223,7 @@ class Detector(val gw: Int, val gh: Int) {
         val length: Float, val elongation: Float
     )
 
-    private fun largestBlob(thr: Float): Blob? {
+    private fun largestBlob(): Blob? {
         java.util.Arrays.fill(seen, false)
         var bestStart = -1
         var bestSize = 0
@@ -206,17 +237,16 @@ class Detector(val gw: Int, val gh: Int) {
         // Measure the winning blob.
         java.util.Arrays.fill(seen, false)
         val size = flood(bestStart)
-        var sx = 0f; var sy = 0f; var sw = 0f; var sumD = 0f
+        var sx = 0f; var sy = 0f; var sumD = 0f
         var minX = gw; var minY = gh; var maxX = 0; var maxY = 0
         for (q in 0 until size) {
             val i = queue[q]
             val x = i % gw; val y = i / gw
-            val d = cur[i] - bg[i] + thr // weights stay positive even after bg moved
-            sx += x * d; sy += y * d; sw += d; sumD += max(0f, cur[i] - bg[i])
+            sx += x; sy += y; sumD += max(0f, cur[i] - bg[i])
             if (x < minX) minX = x; if (y < minY) minY = y
             if (x > maxX) maxX = x; if (y > maxY) maxY = y
         }
-        val cx = sx / sw; val cy = sy / sw
+        val cx = sx / size; val cy = sy / size
         var xx = 0f; var yy = 0f; var xy = 0f
         for (q in 0 until size) {
             val i = queue[q]
@@ -258,8 +288,8 @@ class Detector(val gw: Int, val gh: Int) {
         return tail
     }
 
-    private fun expireTrack(tsNs: Long) {
-        if (trackT.isNotEmpty() && abs(tsNs - trackT[trackT.size - 1]) > TRACK_GAP_NS) clearTrack()
+    private fun expireTrack(tsNs: Long, gapNs: Long) {
+        if (trackT.isNotEmpty() && abs(tsNs - trackT[trackT.size - 1]) > gapNs) clearTrack()
     }
 
     private fun clearTrack() { trackX.clear(); trackY.clear(); trackT.clear() }
@@ -270,8 +300,8 @@ class Detector(val gw: Int, val gh: Int) {
     }
 
     companion object {
-        const val WARMUP_FRAMES = 20
-        const val MAX_JUMP_CELLS = 30f
+        /** Never treat a jump smaller than this many brightness levels as hot. */
+        const val FLOOR = 2f
         const val TRACK_GAP_NS = 200_000_000L
     }
 }
