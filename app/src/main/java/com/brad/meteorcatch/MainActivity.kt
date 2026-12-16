@@ -55,6 +55,15 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private var versionTaps = 0
     private var lastVersionTap = 0L
     @Volatile private var detector: Detector? = null
+    /** The armed session's report, written to the log at stop and every 10 minutes. */
+    @Volatile private var report: SessionReport? = null
+    /** Warnings since the camera started, copied into the next session report. */
+    private val cameraWarnings = java.util.Collections.synchronizedList(ArrayList<String>())
+    /** How the free version's watermark step is doing, for the session report. */
+    @Volatile private var watermarkStatus = "not used"
+    /** Video health check while armed: encoder frame count at the last check. */
+    private var lastPackets = -1L
+    private var stalledChecks = 0
 
     private var surfaceReady = false
     private var running = false
@@ -127,7 +136,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     override fun onPause() {
         super.onPause()
-        if (armed) setArmed(false)
+        if (armed) setArmed(false, "app closed or screen turned off")
         stopCamera()
         try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
         (getSystemService(Context.POWER_SERVICE) as PowerManager)
@@ -160,7 +169,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         surfaceReady = false
-        if (armed) setArmed(false)
+        if (armed) setArmed(false, "app closed or screen turned off")
         stopCamera()
     }
 
@@ -168,6 +177,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     private fun maybeStart() {
         if (running || !surfaceReady) return
+        cameraWarnings.clear()
+        watermarkStatus = "not used (no video)"
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val c = cfg ?: return
         orientationHint = computeOrientationHint(c.sensorOrientation)
@@ -199,6 +210,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
 
     private fun stopCamera() {
         if (!running) return
+        if (armed) endReport("camera restarted (settings change) or stopped")
         running = false
         armed = false
         detector = null
@@ -286,14 +298,20 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
      * Pro (or if the watermark step can't start): straight into the encoder.
      */
     private fun encoderInput(rec: ClipRecorder, c: CameraController.Config): Surface {
-        if (prefs.pro) return rec.inputSurface
+        if (prefs.pro) {
+            watermarkStatus = "off (Pro)"
+            return rec.inputSurface
+        }
         return try {
             val wm = VideoWatermark(rec.inputSurface, c.videoSize.width, c.videoSize.height, orientationHint)
             watermarker = wm
+            watermarkStatus = "on"
             wm.inputSurface
         } catch (e: Exception) {
             // Clips go unmarked; mark their photos instead.
             rec.stampPhotos = true
+            watermarkStatus = "unavailable (${e.message})"
+            warn("Video watermark unavailable on this phone")
             showMessage("Video watermark unavailable on this phone", 8_000)
             rec.inputSurface
         }
@@ -343,6 +361,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     private val stillsListener = object : StillsCamera.Listener {
         override fun onStillFrame(res: Detector.Result) {
             lastHot = res.hotCells
+            if (armed) report?.onFrame(res, SystemClock.elapsedRealtimeNanos())
             if (res.vetoTs != 0L) {
                 recorder?.cancel()
                 ui.post { showMessage("Skipped a plane or satellite", 4_000) }
@@ -360,6 +379,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         }
 
         override fun onStillSaved(e: EventLog.Event, attachToClip: Boolean) {
+            if (e.kind != "manual") report?.photoSaved()
             val rec = recorder
             val photo = e.photo
             if (attachToClip && rec != null && photo != null) rec.attachPhoto(photo, e.info)
@@ -367,15 +387,25 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         }
 
         override fun onStillsError(msg: String) {
+            warn(msg)
             ui.post { showMessage(msg, 15_000) }
+        }
+
+        override fun wantNearMissSnapshot(res: Detector.Result): Boolean =
+            diagOn && report?.wantSnapshot(res.nearScore) == true
+
+        override fun onNearMissSnapshot(y: ByteArray, w: Int, h: Int, box: FloatArray, res: Detector.Result) {
+            saveNearMiss(y, w, h, box, res)
         }
     }
 
-    /** Copy the analysis frame now (the camera reuses it), then save it in the background. */
-    private fun saveDiagnostic(buf: java.nio.ByteBuffer, rowStride: Int, w: Int, h: Int, box: FloatArray?, info: String) {
-        val now = SystemClock.uptimeMillis()
-        if (now - lastDiagMs < 5_000) return
-        lastDiagMs = now
+    private fun warn(msg: String) {
+        if (cameraWarnings.size < 10 && msg !in cameraWarnings) cameraWarnings.add(msg)
+        report?.warn(msg)
+    }
+
+    /** Copy an 8-bit plane without row padding. */
+    private fun copyY(buf: java.nio.ByteBuffer, rowStride: Int, w: Int, h: Int): ByteArray {
         val y = ByteArray(w * h)
         val lim = buf.limit()
         for (r in 0 until h) {
@@ -385,6 +415,30 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             buf.position(start)
             buf.get(y, r * w, len)
         }
+        return y
+    }
+
+    /** Save a near-miss snapshot; keep only the session's best 5 on the phone. */
+    private fun saveNearMiss(y: ByteArray, w: Int, h: Int, box: FloatArray, res: Detector.Result) {
+        val r = report ?: return
+        if (y.isEmpty() || w == 0) { r.addSnapshot(res.nearScore, null); return }
+        val info = "near miss: ${res.nearMiss} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
+            "${(res.nearScore * 100).toInt()}% of the way · ${settingsSummary()}"
+        val ctx = applicationContext
+        diagExec.execute {
+            var uri: android.net.Uri? = null
+            try { uri = Diagnostics.save(ctx, y, w, h, box, info, "nearmiss") } catch (_: Exception) {}
+            val drop = r.addSnapshot(res.nearScore, uri)
+            if (drop != null) try { ctx.contentResolver.delete(drop, null, null) } catch (_: Exception) {}
+        }
+    }
+
+    /** Copy the analysis frame now (the camera reuses it), then save it in the background. */
+    private fun saveDiagnostic(buf: java.nio.ByteBuffer, rowStride: Int, w: Int, h: Int, box: FloatArray?, info: String) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDiagMs < 5_000) return
+        lastDiagMs = now
+        val y = copyY(buf, rowStride, w, h)
         val ctx = applicationContext
         diagExec.execute {
             try { Diagnostics.save(ctx, y, w, h, box, info) } catch (_: Exception) {}
@@ -441,6 +495,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         val plane = image.planes[0]
         val res = d.process(plane.buffer, plane.rowStride, image.width, image.height, image.timestamp)
         lastHot = res.hotCells
+        if (armed) {
+            report?.onFrame(res, image.timestamp)
+            val b = res.box
+            if (b != null && res.nearMiss.isNotEmpty() && diagOn && report?.wantSnapshot(res.nearScore) == true) {
+                saveNearMiss(copyY(plane.buffer, plane.rowStride, image.width, image.height),
+                    image.width, image.height, b, res)
+            }
+        }
         if (res.vetoTs != 0L) {
             recorder?.cancel()
             ui.post { showMessage("Skipped a plane or satellite", 4_000) }
@@ -460,10 +522,12 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     }
 
     override fun onCameraError(msg: String) {
+        warn(msg)
         ui.post { showMessage(msg, 15_000) }
     }
 
     override fun onClipSaved(e: EventLog.Event) {
+        if (e.video.isNotEmpty() && e.kind != "manual") report?.clipSaved()
         ui.post {
             if (e.session == sessionId) savedCount++
             if (e.video.isEmpty()) showMessage("Saved ${e.kind} photo", 4_000)
@@ -472,12 +536,13 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     }
 
     override fun onRecorderError(msg: String) {
+        warn(msg)
         ui.post { showMessage(msg, 15_000) }
     }
 
     // ---------------------------------------------------------------- arming and guards
 
-    private fun setArmed(on: Boolean) {
+    private fun setArmed(on: Boolean, stopReason: String = "STOP tapped") {
         if (on) {
             if (!running) maybeStart()
             if (!running) {
@@ -490,9 +555,11 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             recorder?.sessionId = sessionId
             stills.sessionId = sessionId
             detector?.reset()
+            startReport()
             armed = true
             stills.armed = true
         } else {
+            if (armed) endReport(stopReason)
             armed = false
             stills.armed = false
             stills.flush()
@@ -502,6 +569,90 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         updateStatus()
     }
 
+    private fun modeLabel(): String = when {
+        prefs.mode == Detector.Kind.LIGHTNING -> "Lightning"
+        useStills() && stills.withVideo -> "Meteor (RAW + video)"
+        useStills() -> "Meteor (RAW photos)"
+        else -> "Meteor (video)"
+    }
+
+    private fun planLabel(): String = "${if (prefs.pro) "Pro" else "Free"} · build ${BuildConfig.VERSION_NAME}"
+
+    private fun startReport() {
+        val c = cfg
+        val focus = if (prefs.focusInfinity && c?.canFocusInfinity == true) " · focus infinity" else ""
+        val zoom = if (c?.zoomRange != null) " · ${"%.1f".format(prefs.zoom)}x" else ""
+        val mask = if (prefs.maskRects.isNotEmpty()) " · mask on" else ""
+        val r = SessionReport(sessionId, modeLabel(), planLabel(), settingsSummary() + focus + zoom + mask,
+            batteryPct, plugged)
+        recorder?.let { r.encoderStart = it.packets }
+        watermarker?.let { r.watermarkStart = it.framesDrawn }
+        synchronized(cameraWarnings) { cameraWarnings.forEach { r.warn(it) } }
+        r.thermal((getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus)
+        report = r
+        lastPackets = -1L
+        stalledChecks = 0
+        ui.removeCallbacks(checkpoint)
+        ui.postDelayed(checkpoint, CHECKPOINT_MS)
+        ui.removeCallbacks(videoCheck)
+        ui.postDelayed(videoCheck, VIDEO_CHECK_MS)
+    }
+
+    private fun reportText(r: SessionReport, stopReason: String?): String {
+        val wm = watermarker
+        val status = if (wm != null && wm.frameErrors > 0) "$watermarkStatus, ${wm.frameErrors} frames failed"
+            else watermarkStatus
+        return r.text(stopReason, batteryPct, recorder?.packets ?: 0L, status, wm?.framesDrawn ?: 0L, savedCount)
+    }
+
+    private fun writeReport(r: SessionReport, stopReason: String?) {
+        val text = reportText(r, stopReason)
+        val e = EventLog.Event(System.currentTimeMillis(), r.sessionId, "session", "", null,
+            ((System.currentTimeMillis() - r.sessionId) / 1000f), text)
+        val ctx = applicationContext
+        diagExec.execute { try { EventLog.putSession(ctx, e) } catch (_: Exception) {} }
+    }
+
+    private fun endReport(stopReason: String) {
+        val r = report ?: return
+        report = null
+        ui.removeCallbacks(checkpoint)
+        ui.removeCallbacks(videoCheck)
+        writeReport(r, stopReason)
+    }
+
+    private val checkpoint = object : Runnable {
+        override fun run() {
+            val r = report ?: return
+            writeReport(r, null)
+            ui.postDelayed(this, CHECKPOINT_MS)
+        }
+    }
+
+    /**
+     * While armed with video on: if the encoder has had no new frames for two checks in a row,
+     * clips can't be saved. Say so on screen and in the report. Photos still save.
+     */
+    private val videoCheck = object : Runnable {
+        override fun run() {
+            if (report == null) return
+            val rec = recorder
+            if (rec != null) {
+                val now = rec.packets
+                if (lastPackets >= 0 && now == lastPackets) stalledChecks++ else stalledChecks = 0
+                lastPackets = now
+                if (stalledChecks == 2) {
+                    val wm = watermarker
+                    val why = if (wm != null) " (watermark step passed ${wm.framesDrawn} frames)" else ""
+                    val msg = "Video is not recording: clips can't be saved right now$why. Photos still save."
+                    warn(msg)
+                    showMessage(msg, 600_000)
+                }
+            }
+            ui.postDelayed(this, VIDEO_CHECK_MS)
+        }
+    }
+
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
             val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -509,15 +660,16 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             if (level >= 0 && scale > 0) batteryPct = level * 100 / scale
             plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
             if (armed && !plugged && batteryPct <= prefs.batteryStop) {
-                setArmed(false)
+                setArmed(false, "battery cutoff at $batteryPct%")
                 showMessage("Stopped at $batteryPct% battery. Clips captured so far are saved.", 600_000)
             }
         }
     }
 
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { st ->
+        report?.thermal(st)
         if (st >= PowerManager.THERMAL_STATUS_SEVERE && running) {
-            setArmed(false)
+            if (armed) setArmed(false, "heat guard (phone too hot)")
             stopCamera()
             showMessage("Stopped: the phone is too hot. Let it cool, then tap ARM.", 600_000)
         }
@@ -773,11 +925,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         })
 
         box.addView(heading("Camera"))
-        box.addView(note("Exposure per frame. Longer exposures gather more light, so fainter meteors show up, " +
-            "but the video gets choppier. Use 1/30 for lightning."))
+        box.addView(note(if (prefs.mode == Detector.Kind.METEOR)
+            "Exposure per frame. Longer exposures gather more light, so fainter meteors show up, " +
+                "but the video gets choppier. For faster speeds, switch to Lightning mode."
+            else "Exposure per frame. Use 1/30 s for the sharpest lightning video; longer exposures " +
+                "show fainter flashes but the video gets choppier."))
         if (useStills() && c != null) {
             box.addView(note("Meteor mode reads the sensor's RAW data directly, with no smoothing. Each meteor " +
-                "is saved as a DNG (full RAW) plus a JPEG, and a video clip if turned on below."))
+                "is saved as a JPEG (plus a full RAW DNG in Pro), and a video clip if turned on below."))
             val sRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (ms in StillsCamera.exposureChoices(c)) {
                 val b = Button(this).apply {
@@ -886,12 +1041,14 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             pushCameraSettings()
             detector?.reset()
         })
-        box.addView(toggle("Save a snapshot of each trigger", prefs.diagnostics) {
+        box.addView(toggle("Save diagnostic snapshots", prefs.diagnostics) {
             prefs.diagnostics = it
             diagOn = it
         })
-        box.addView(note("Snapshots show exactly what the detector saw, saved to Pictures/FlashCatch/Diagnostics. " +
-            "Log has a Share button for the trigger details."))
+        box.addView(note("Saved to Pictures/FlashCatch/Diagnostics. Meteor mode saves the session's best 5 " +
+            "near misses (nearmiss_...), objects that almost passed as a meteor, so you can see what was turned " +
+            "down. Its own photo already shows each catch. Lightning mode saves a snapshot of each trigger " +
+            "(diag_...). Every session also writes a report to the Log, caught or not. Share sends it."))
 
         box.addView(heading("FlashCatch Pro"))
         if (prefs.pro) {
@@ -1011,6 +1168,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
     }
 
     companion object {
+        private const val CHECKPOINT_MS = 10 * 60_000L
+        private const val VIDEO_CHECK_MS = 15_000L
         private const val REQ_CAMERA = 1
     }
 }

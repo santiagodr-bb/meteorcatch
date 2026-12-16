@@ -20,7 +20,9 @@ import kotlin.math.sqrt
  */
 object Diagnostics {
 
-    fun save(ctx: Context, y: ByteArray, w: Int, h: Int, box: FloatArray?, info: String) {
+    /** Returns the saved picture, or null. [prefix] starts the file name ("diag" or "nearmiss"). */
+    fun save(ctx: Context, y: ByteArray, w: Int, h: Int, box: FloatArray?, info: String,
+             prefix: String = "diag"): android.net.Uri? {
         // Stretch from the median (sky) to the 99.9th percentile so faint detail shows.
         val hist = IntArray(256)
         for (b in y) hist[b.toInt() and 0xFF]++
@@ -56,7 +58,7 @@ object Diagnostics {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val resolver = ctx.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "diag_$stamp.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "${prefix}_$stamp.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/FlashCatch/Diagnostics")
             put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -64,12 +66,13 @@ object Diagnostics {
         val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
         if (uri == null) {
             bmp.recycle()
-            return
+            return null
         }
         resolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
         bmp.recycle()
         values.clear()
         values.put(MediaStore.Images.Media.IS_PENDING, 0)
         resolver.update(uri, values, null, null)
+        return uri
     }
 }

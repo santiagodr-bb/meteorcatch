@@ -58,6 +58,10 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         /** A photo was saved. If [attachToClip], it belongs to the video clip being recorded. */
         fun onStillSaved(e: EventLog.Event, attachToClip: Boolean)
         fun onStillsError(msg: String)
+        /** A near miss worth a snapshot? Asked only for frames with a near miss. */
+        fun wantNearMissSnapshot(res: Detector.Result): Boolean = false
+        /** An 8-bit crop around the near miss, [box] in 0..1 of the crop. */
+        fun onNearMissSnapshot(y: ByteArray, w: Int, h: Int, box: FloatArray, res: Detector.Result) {}
     }
 
     class Settings(
@@ -274,6 +278,17 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
 
         val res = det.processGrid(grid, img.timestamp)
         listener.onStillFrame(res)
+        val nmBox = res.box
+        if (armed && res.nearMiss.isNotEmpty() && nmBox != null && listener.wantNearMissSnapshot(res)) {
+            val crop = try {
+                nearMissCrop(img, nmBox, c.blackLevel)
+            } catch (e: Exception) {
+                Log.w(TAG, "near-miss snapshot failed", e)
+                null
+            }
+            // Always answer, even with nothing, so the next near miss can be considered.
+            listener.onNearMissSnapshot(crop?.y ?: ByteArray(0), crop?.w ?: 0, crop?.h ?: 0, crop?.box ?: nmBox, res)
+        }
 
         // Resolve the held frame: drop it if it was a plane, save it once it is confirmed.
         if (heldTs != 0L) {
@@ -297,6 +312,58 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
             lastHoldMs = now
             hold(img, res, "meteor")
         }
+    }
+
+    private data class Crop(val y: ByteArray, val w: Int, val h: Int, val box: FloatArray)
+
+    /**
+     * A grayscale crop around a near miss at half resolution (each 2x2 Bayer block averaged),
+     * at least 640 pixels square, stretched from the sky level to the brightest detail.
+     * Not turned upright: it shows the sensor's own orientation, like the other diagnostics.
+     */
+    private fun nearMissCrop(img: Image, b: FloatArray, black: Float): Crop {
+        val w = img.width
+        val h = img.height
+        val side = 1280
+        val cx = ((b[0] + b[2]) / 2f * w).toInt()
+        val cy = ((b[1] + b[3]) / 2f * h).toInt()
+        val bw = ((b[2] - b[0]) * w).toInt() + 200
+        val bh = ((b[3] - b[1]) * h).toInt() + 200
+        val cw = (maxOf(side, bw).coerceAtMost(w)) and 1.inv()
+        val chh = (maxOf(side, bh).coerceAtMost(h)) and 1.inv()
+        val x0 = ((cx - cw / 2).coerceIn(0, w - cw)) and 1.inv()
+        val y0 = ((cy - chh / 2).coerceIn(0, h - chh)) and 1.inv()
+        val ow = cw / 2
+        val oh = chh / 2
+        val v = FloatArray(ow * oh)
+        val plane = img.planes[0]
+        val sb = plane.buffer.asShortBuffer()
+        val rowShorts = plane.rowStride / 2
+        val r0 = ShortArray(cw)
+        val r1 = ShortArray(cw)
+        for (oy in 0 until oh) {
+            sb.position((y0 + oy * 2) * rowShorts + x0); sb.get(r0, 0, cw)
+            sb.position((y0 + oy * 2 + 1) * rowShorts + x0); sb.get(r1, 0, cw)
+            for (ox in 0 until ow) {
+                val x = ox * 2
+                val s = (r0[x].toInt() and 0xFFFF) + (r0[x + 1].toInt() and 0xFFFF) +
+                    (r1[x].toInt() and 0xFFFF) + (r1[x + 1].toInt() and 0xFFFF)
+                v[oy * ow + ox] = s / 4f - black
+            }
+        }
+        // Stretch from the median (sky) to the 99.9th percentile, from a sample.
+        val step = maxOf(1, v.size / 20_000)
+        val sample = FloatArray((v.size + step - 1) / step) { v[minOf(it * step, v.size - 1)] }
+        sample.sort()
+        val lo = sample[sample.size / 2]
+        val hi = maxOf(lo + 4f, sample[minOf(sample.size - 1, (sample.size * 0.999).toInt())])
+        val y = ByteArray(v.size)
+        for (i in v.indices) y[i] = (((v[i] - lo) / (hi - lo)).coerceIn(0f, 1f) * 255f).toInt().toByte()
+        val box = floatArrayOf(
+            ((b[0] * w - x0) / cw).coerceIn(0f, 1f), ((b[1] * h - y0) / chh).coerceIn(0f, 1f),
+            ((b[2] * w - x0) / cw).coerceIn(0f, 1f), ((b[3] * h - y0) / chh).coerceIn(0f, 1f)
+        )
+        return Crop(y, ow, oh, box)
     }
 
     /** Copy the RAW frame (packed, no row padding) so the camera can reuse its buffer. */
@@ -539,7 +606,7 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
                 c.exposureRange?.upper?.div(1_000_000L) ?: 1000L,
                 if (c.maxFrameNs > 0) c.maxFrameNs / 1_000_000L else Long.MAX_VALUE
             )
-            return listOf(250, 500, 1000, 2000, 4000).filter { it <= maxMs }.ifEmpty { listOf(250) }
+            return listOf(125, 250, 500, 1000, 2000, 4000).filter { it <= maxMs }.ifEmpty { listOf(250) }
         }
 
         fun label(ms: Int): String = if (ms < 1000) "1/${1000 / ms} s" else "${ms / 1000} s"

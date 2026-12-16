@@ -50,6 +50,11 @@ class VideoWatermark(
     private lateinit var fullQuad: FloatBuffer
     private lateinit var markQuad: FloatBuffer
     @Volatile private var released = false
+    /** Frames passed to the encoder, and frames that failed, for the session report. */
+    @Volatile var framesDrawn = 0L
+        private set
+    @Volatile var frameErrors = 0L
+        private set
 
     /** Give this to the camera in place of the encoder's surface. */
     lateinit var inputSurface: Surface
@@ -173,8 +178,9 @@ class VideoWatermark(
             GLES20.glDisable(GLES20.GL_BLEND)
 
             EGLExt.eglPresentationTimeANDROID(display, eglSurface, st.timestamp)
-            EGL14.eglSwapBuffers(display, eglSurface)
+            if (EGL14.eglSwapBuffers(display, eglSurface)) framesDrawn++ else frameErrors++
         } catch (e: Exception) {
+            frameErrors++
             Log.w(TAG, "frame failed", e)
         }
     }

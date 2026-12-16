@@ -33,6 +33,22 @@ object EventLog {
         file(ctx).appendText(o.toString() + "\n")
     }
 
+    /** Write a session's report, replacing the earlier one for the same session if there is one. */
+    @Synchronized
+    fun putSession(ctx: Context, e: Event) {
+        val f = file(ctx)
+        val keep = if (f.exists()) f.readLines().filter { line ->
+            try {
+                val o = JSONObject(line)
+                !(o.optString("kind") == "session" && o.optLong("session") == e.session)
+            } catch (_: Exception) {
+                true
+            }
+        } else emptyList()
+        f.writeText(if (keep.isEmpty()) "" else keep.joinToString("\n", postfix = "\n"))
+        append(ctx, e)
+    }
+
     @Synchronized
     fun readAll(ctx: Context): List<Event> {
         val f = file(ctx)

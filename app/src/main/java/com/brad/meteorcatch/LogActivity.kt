@@ -67,6 +67,11 @@ class LogActivity : Activity() {
         })
         root.addView(top)
         root.addView(TextView(this).apply {
+            text = appLine()
+            textSize = 12f
+            setTextColor(Color.rgb(160, 160, 170))
+        })
+        root.addView(TextView(this).apply {
             text = "Tap the picture to see the best still. Tap the row to play the video."
             textSize = 12f
             setTextColor(Color.rgb(160, 160, 170))
@@ -101,7 +106,7 @@ class LogActivity : Activity() {
         for (e in events) {
             if (e.session != currentSession) {
                 currentSession = e.session
-                val count = events.count { it.session == e.session }
+                val count = events.count { it.session == e.session && it.kind != "session" }
                 val start = if (e.session > 0) dayFmt.format(Date(e.session)) else "Session"
                 list.addView(TextView(this).apply {
                     text = "Session started $start · $count event${if (count == 1) "" else "s"}"
@@ -111,9 +116,22 @@ class LogActivity : Activity() {
                     setPadding(0, dp(18), 0, dp(6))
                 })
             }
-            list.addView(row(e, timeFmt))
+            list.addView(if (e.kind == "session") reportRow(e) else row(e, timeFmt))
         }
     }
+
+    /** The session report: plain text, no picture. */
+    private fun reportRow(e: EventLog.Event): TextView = TextView(this).apply {
+        text = e.info
+        textSize = 13f
+        setTextColor(Color.rgb(210, 210, 220))
+        setBackgroundColor(Color.rgb(24, 24, 32))
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        setTextIsSelectable(true)
+    }
+
+    private fun appLine(): String =
+        "FlashCatch ${BuildConfig.VERSION_NAME} · ${if (Prefs(this).pro) "Pro" else "Free"}"
 
     private fun row(e: EventLog.Event, timeFmt: SimpleDateFormat): LinearLayout {
         val row = LinearLayout(this).apply {
@@ -173,7 +191,12 @@ class LogActivity : Activity() {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
         val text = buildString {
             append("FlashCatch log, newest first\n")
+            append(appLine()).append('\n')
             for (e in events) {
+                if (e.kind == "session") {
+                    append('\n').append(e.info).append("\n\n")
+                    continue
+                }
                 append(fmt.format(Date(e.time))).append(" · ").append(e.kind)
                 if (e.info.isNotEmpty()) append(" · ").append(e.info)
                 append('\n')

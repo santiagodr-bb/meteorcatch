@@ -73,6 +73,9 @@ class ClipRecorder(
     @Volatile var preUs = 3_000_000L
     @Volatile var postUs = 4_000_000L
     @Volatile var sessionId = 0L
+    /** Encoded video frames so far, for the session report. */
+    @Volatile var packets = 0L
+        private set
     /** Free version without the video mark: stamp the mark on the saved photo instead. */
     @Volatile var stampPhotos = false
     /** Pro: add each catch's best frame to the session's stacked image. */
@@ -185,6 +188,7 @@ class ClipRecorder(
     }
 
     private fun onPacket(p: Packet) {
+        packets++
         lastPtsUs = p.ptsUs
         ring.addLast(p)
         val pend = pending

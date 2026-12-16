@@ -42,7 +42,20 @@ class Detector(val gw: Int, val gh: Int) {
         /** Timestamp of an earlier trigger that turned out to be a plane or satellite (cancel it). */
         val vetoTs: Long = 0L,
         /** Timestamp of an earlier trigger that passed the plane check (safe to keep). */
-        val keepTs: Long = 0L
+        val keepTs: Long = 0L,
+        /**
+         * Report only, never changes what fires. When a streak-like object was turned down, the
+         * tests it failed (for example "too short, too faint"). Empty when there was no candidate.
+         */
+        val nearMiss: String = "",
+        /** How close the near miss came to passing every test, 0..1 (1 = passed them all). */
+        val nearScore: Float = 0f,
+        /** A streak was found but it was moving like a plane or satellite, so it was skipped. */
+        val planeBlock: Boolean = false,
+        /** Meteor mode: a big part of the frame changed at once (lights, clouds, exposure). */
+        val skyChange: Boolean = false,
+        /** Share of the unmasked sky that brightened this frame. */
+        val skyFrac: Float = 0f
     )
 
     @Volatile var mode = Kind.METEOR
@@ -182,14 +195,15 @@ class Detector(val gw: Int, val gh: Int) {
 
         if (mode == Kind.LIGHTNING) {
             return if (frac >= minAreaFrac)
-                Result(true, sumD, hotCount, null, "flash", meanJump = sumD / max(1, hotCount), cells = hotCount)
-            else Result(false, 0f, hotCount, null)
+                Result(true, sumD, hotCount, null, "flash", meanJump = sumD / max(1, hotCount), cells = hotCount,
+                    skyFrac = frac)
+            else Result(false, 0f, hotCount, null, skyFrac = frac)
         }
 
         // Meteor mode. A big change across the frame (headlights, exposure jump) is not a meteor.
         if (frac > 0.05f) {
             clearTrack()
-            return Result(false, 0f, hotCount, null, shift = shift, keepTs = keepTs)
+            return Result(false, 0f, hotCount, null, shift = shift, keepTs = keepTs, skyChange = true, skyFrac = frac)
         }
 
         val gapNs = max(TRACK_GAP_NS, frameNs * 5 / 2)
@@ -268,6 +282,25 @@ class Detector(val gw: Int, val gh: Int) {
 
         val fire = (streak || moving) && !slowMover && vetoTs == 0L
         if (fire && watch == null) watch = cur
+
+        // For the session report only: why a streak-like object did not fire.
+        val planeBlock = !fire && (streak || moving)
+        var nearMiss = ""
+        var nearScore = 0f
+        if (!fire && !planeBlock && blob.length >= 0.5f * minStreak) {
+            val failed = ArrayList<String>()
+            var score = 1f
+            fun test(ratio: Float, name: String) {
+                if (ratio < 1f) { failed.add(name); score *= max(0f, ratio) }
+            }
+            test(blob.length / minStreak, "too short")
+            test(blob.elongation / 3f, "not thin enough")
+            test(blob.coverage / 0.75f, "broken")
+            test(2f / max(blob.width, 0.01f), "too wide")
+            test(blob.meanJump / (1.5f * floor), "too faint")
+            if (failed.isNotEmpty()) { nearMiss = failed.joinToString(", "); nearScore = score }
+        }
+
         return if (fire) Result(
             true, blob.sumD, hotCount, box,
             reason = if (streak) "streak" else "motion",
@@ -277,7 +310,14 @@ class Detector(val gw: Int, val gh: Int) {
             shift = shift,
             vetoTs = vetoTs,
             keepTs = keepTs
-        ) else Result(false, 0f, hotCount, box, shift = shift, vetoTs = vetoTs, keepTs = keepTs)
+        ) else Result(
+            false, 0f, hotCount, box,
+            lengthPx = (blob.length / cellsPerPx).toInt(),
+            meanJump = blob.meanJump,
+            cells = blob.size,
+            shift = shift, vetoTs = vetoTs, keepTs = keepTs,
+            nearMiss = nearMiss, nearScore = nearScore, planeBlock = planeBlock, skyFrac = frac
+        )
     }
 
     private fun downsample(plane: ByteBuffer, rowStride: Int, w: Int, h: Int) {
