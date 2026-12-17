@@ -12,7 +12,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionName = "1.7." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
+        versionName = "1.8." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         // Test builds have a hidden Free/Pro switch (tap the version 7 times in Settings).
         // A Play Store build sets FLASHCATCH_STORE_BUILD=true, which removes it.
         buildConfigField("boolean", "TEST_TOOLS",

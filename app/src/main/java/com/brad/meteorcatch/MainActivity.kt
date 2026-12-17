@@ -355,7 +355,9 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             prefs.nightBoost -> "1/${prefs.fps} s"
             else -> "auto ${prefs.fps} fps"
         }
-        return "$exp · ISO $iso · sens ${prefs.sensitivity}" + (if (prefs.lowNr) " · low NR" else "")
+        // Meteor mode on RAW ignores the less-smoothing setting (its video keeps noise reduction).
+        val nr = if (stillsActive) (if (stills.withVideo) " · video NR on" else "") else if (prefs.lowNr) " · low NR" else ""
+        return "$exp · ISO $iso · sens ${prefs.sensitivity}$nr"
     }
 
     private val stillsListener = object : StillsCamera.Listener {
@@ -498,7 +500,7 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
         if (armed) {
             report?.onFrame(res, image.timestamp)
             val b = res.box
-            if (b != null && res.nearMiss.isNotEmpty() && diagOn && report?.wantSnapshot(res.nearScore) == true) {
+            if (b != null && res.nearMiss.isNotEmpty() && !res.nearSmall && diagOn && report?.wantSnapshot(res.nearScore) == true) {
                 saveNearMiss(copyY(plane.buffer, plane.rowStride, image.width, image.height),
                     image.width, image.height, b, res)
             }
@@ -1041,6 +1043,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             pushCameraSettings()
             detector?.reset()
         })
+        box.addView(note("Lightning mode only. Meteor mode reads RAW, which is never smoothed, and keeps " +
+            "the camera's noise reduction for its video so clips look cleaner."))
         box.addView(toggle("Save diagnostic snapshots", prefs.diagnostics) {
             prefs.diagnostics = it
             diagOn = it

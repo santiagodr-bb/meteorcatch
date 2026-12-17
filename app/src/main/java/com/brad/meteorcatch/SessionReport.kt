@@ -40,6 +40,8 @@ class SessionReport(
 
     private var nearMisses = 0
     private var lastNearMs = 0L
+    private var smallPieces = 0
+    private var lastSmallMs = 0L
     private val best = ArrayList<NearMiss>()
 
     private val warnings = LinkedHashSet<String>()
@@ -63,7 +65,7 @@ class SessionReport(
         val now = System.currentTimeMillis()
         if (res.triggered) triggers++
         // One plane can block many frames in a row; count it once per 5 s.
-        if (res.planeBlock || res.vetoTs != 0L) {
+        if (res.planeBlock || res.planeSeen || res.vetoTs != 0L) {
             if (now - lastPlaneMs > 5_000L) planes.add(now)
             lastPlaneMs = now
         }
@@ -71,7 +73,11 @@ class SessionReport(
             if (now - lastSkyChangeMs > 2_000L) skyChanges++
             lastSkyChangeMs = now
         }
-        if (res.nearMiss.isNotEmpty()) {
+        if (res.nearMiss.isNotEmpty() && res.nearSmall) {
+            // Small pieces: counted, but never listed or snapshotted (mostly noise lining up).
+            if (now - lastSmallMs > 1_000L) smallPieces++
+            lastSmallMs = now
+        } else if (res.nearMiss.isNotEmpty()) {
             if (now - lastNearMs > 1_000L) nearMisses++
             lastNearMs = now
             if (best.size < 5 || res.nearScore > best.last().score) {
@@ -191,6 +197,7 @@ class SessionReport(
                 }
             }
             append('\n')
+            append("Small pieces (under half a streak, not listed): ").append(smallPieces).append('\n')
             append("Near-miss snapshots: ").append(snaps.size)
             if (snaps.isNotEmpty()) append(" in Pictures/FlashCatch/Diagnostics (nearmiss_...)")
             append('\n')

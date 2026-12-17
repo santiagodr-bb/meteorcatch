@@ -235,7 +235,12 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     c.zoomRange?.let { b.set(CaptureRequest.CONTROL_ZOOM_RATIO, s.zoom.coerceIn(it.lower, it.upper)) }
                 }
-                CameraController.applyLowNoise(b, c, s.lowNr)
+                // Detection reads RAW, which noise reduction never touches, so the less-smoothing
+                // setting would only make the video noisier. Meteor mode keeps the camera's own
+                // noise reduction for the clip.
+                if (withVideo && c.nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                }
                 cs.setRepeatingRequest(b.build(), captureCallback, camHandler)
             } catch (e: Exception) {
                 listener.onStillsError("Could not apply camera settings: ${e.message}")
@@ -279,7 +284,7 @@ class StillsCamera(private val ctx: Context, private val listener: Listener) {
         val res = det.processGrid(grid, img.timestamp)
         listener.onStillFrame(res)
         val nmBox = res.box
-        if (armed && res.nearMiss.isNotEmpty() && nmBox != null && listener.wantNearMissSnapshot(res)) {
+        if (armed && res.nearMiss.isNotEmpty() && !res.nearSmall && nmBox != null && listener.wantNearMissSnapshot(res)) {
             val crop = try {
                 nearMissCrop(img, nmBox, c.blackLevel)
             } catch (e: Exception) {

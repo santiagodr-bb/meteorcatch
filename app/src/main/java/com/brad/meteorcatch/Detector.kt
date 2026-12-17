@@ -55,7 +55,14 @@ class Detector(val gw: Int, val gh: Int) {
         /** Meteor mode: a big part of the frame changed at once (lights, clouds, exposure). */
         val skyChange: Boolean = false,
         /** Share of the unmasked sky that brightened this frame. */
-        val skyFrac: Float = 0f
+        val skyFrac: Float = 0f,
+        /** The near miss is only a small piece (under half the shortest streak). Report only. */
+        val nearSmall: Boolean = false,
+        /**
+         * Report only: something is moving along a steady path like a plane or satellite, either
+         * as a blob the plane check already tracks or as a small dot it would not otherwise see.
+         */
+        val planeSeen: Boolean = false
     )
 
     @Volatile var mode = Kind.METEOR
@@ -99,6 +106,8 @@ class Detector(val gw: Int, val gh: Int) {
     private val seenLog = ArrayDeque<Seen>()
     /** The trigger being watched to see whether it keeps moving like a plane. */
     private var watch: Seen? = null
+    /** Report only: recent positions of the main small dot, to spot planes seen only as dots. */
+    private val dotLog = ArrayDeque<Seen>()
 
     private val trackX = ArrayList<Float>()
     private val trackY = ArrayList<Float>()
@@ -127,6 +136,7 @@ class Detector(val gw: Int, val gh: Int) {
             frames = 0
             clearTrack()
             seenLog.clear()
+            dotLog.clear()
             watch = null
         }
         if (frames == 0) {
@@ -211,10 +221,11 @@ class Detector(val gw: Int, val gh: Int) {
             expireTrack(tsNs, gapNs)
             return Result(false, 0f, hotCount, null, shift = shift, keepTs = keepTs)
         }
+        val movingDot = trackDot(blob, tsNs)
         val maxCells = max(60, n / 40)
         if (blob.size < minCells || blob.size > maxCells) {
             expireTrack(tsNs, gapNs)
-            return Result(false, 0f, hotCount, null, shift = shift, keepTs = keepTs)
+            return Result(false, 0f, hotCount, null, shift = shift, keepTs = keepTs, planeSeen = movingDot)
         }
 
         // Plane or satellite: this object has been seen for over a second along one steady path.
@@ -285,9 +296,10 @@ class Detector(val gw: Int, val gh: Int) {
 
         // For the session report only: why a streak-like object did not fire.
         val planeBlock = !fire && (streak || moving)
+        val planeSeen = !fire && (planeBlock || slowMover || movingDot)
         var nearMiss = ""
         var nearScore = 0f
-        if (!fire && !planeBlock && blob.length >= 0.5f * minStreak) {
+        if (!fire && !planeSeen && blob.length >= 0.25f * minStreak) {
             val failed = ArrayList<String>()
             var score = 1f
             fun test(ratio: Float, name: String) {
@@ -316,8 +328,23 @@ class Detector(val gw: Int, val gh: Int) {
             meanJump = blob.meanJump,
             cells = blob.size,
             shift = shift, vetoTs = vetoTs, keepTs = keepTs,
-            nearMiss = nearMiss, nearScore = nearScore, planeBlock = planeBlock, skyFrac = frac
+            nearMiss = nearMiss, nearScore = nearScore, planeBlock = planeBlock, skyFrac = frac,
+            nearSmall = nearMiss.isNotEmpty() && blob.length < 0.5f * minStreak,
+            planeSeen = planeSeen
         )
+    }
+
+    /**
+     * Report only, never changes what fires: follow the frame's main dot (2 to 60 cells) and say
+     * whether it has been moving along one steady line for over a second, like a plane's lights
+     * or a satellite that is too small for the plane check to track. Stricter than the plane
+     * check (3 points must line up, not 2) so random noise rarely counts.
+     */
+    private fun trackDot(blob: Blob, tsNs: Long): Boolean {
+        while (dotLog.isNotEmpty() && tsNs - dotLog.first().ts > 4_000_000_000L) dotLog.removeFirst()
+        if (blob.size < 2 || blob.size > 60) return false
+        dotLog.addLast(Seen(tsNs, blob.cx, blob.cy, blob.size))
+        return steady(dotLog.toList(), anchorFirst = false, minFits = 3)
     }
 
     private fun downsample(plane: ByteBuffer, rowStride: Int, w: Int, h: Int) {
@@ -457,7 +484,7 @@ class Detector(val gw: Int, val gh: Int) {
      * all lie on one straight path at a steady 10 to 400 px/s, with similar sizes. With
      * [anchorFirst], the older point must be the first one (the trigger being checked).
      */
-    private fun steady(points: List<Seen>, anchorFirst: Boolean): Boolean {
+    private fun steady(points: List<Seen>, anchorFirst: Boolean, minFits: Int = 2): Boolean {
         if (points.size < 4) return false
         val nw = points[points.size - 1]
         for (i in 0 until points.size - 1) {
@@ -478,7 +505,7 @@ class Detector(val gw: Int, val gh: Int) {
                 val t = (m.ts - o.ts) / 1e9f
                 if (dist(o.cx + vx * t, o.cy + vy * t, m.cx, m.cy) <= tol) fits++
             }
-            if (fits >= 2) return true
+            if (fits >= minFits) return true
         }
         return false
     }
