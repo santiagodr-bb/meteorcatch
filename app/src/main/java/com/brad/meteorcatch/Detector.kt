@@ -62,7 +62,12 @@ class Detector(val gw: Int, val gh: Int) {
          * Report only: something is moving along a steady path like a plane or satellite, either
          * as a blob the plane check already tracks or as a small dot it would not otherwise see.
          */
-        val planeSeen: Boolean = false
+        val planeSeen: Boolean = false,
+        /**
+         * Lightning mode: how much brighter the unmasked sky is than its background on average.
+         * Measured on every frame, so the brightest frame of a flash can be picked for the photo.
+         */
+        val flash: Float = 0f
     )
 
     @Volatile var mode = Kind.METEOR
@@ -204,10 +209,13 @@ class Detector(val gw: Int, val gh: Int) {
         val frac = hotCount.toFloat() / unmasked
 
         if (mode == Kind.LIGHTNING) {
+            var rise = 0.0
+            for (i in 0 until n) if (!m[i] && dd[i] > 0f) rise += dd[i]
+            val flash = (rise / unmasked).toFloat()
             return if (frac >= minAreaFrac)
                 Result(true, sumD, hotCount, null, "flash", meanJump = sumD / max(1, hotCount), cells = hotCount,
-                    skyFrac = frac)
-            else Result(false, 0f, hotCount, null, skyFrac = frac)
+                    skyFrac = frac, flash = flash)
+            else Result(false, 0f, hotCount, null, skyFrac = frac, flash = flash)
         }
 
         // Meteor mode. A big change across the frame (headlights, exposure jump) is not a meteor.

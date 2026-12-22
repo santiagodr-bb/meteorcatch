@@ -509,11 +509,16 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             recorder?.cancel()
             ui.post { showMessage("Skipped a plane or satellite", 4_000) }
         }
+        // Camera timestamp of this frame. The encoder gets the same timestamp for the same
+        // capture, so the recorder can find this exact frame in the video.
+        val frameUs = image.timestamp / 1000L
+        val lightning = d.mode == Detector.Kind.LIGHTNING
         if (res.triggered && armed) {
-            val kind = if (d.mode == Detector.Kind.LIGHTNING) "lightning" else "meteor"
+            val kind = if (lightning) "lightning" else "meteor"
             val info = "${res.reason} · ${res.lengthPx} px · jump ${"%.1f".format(res.meanJump)} · " +
                 "${res.cells} cells · ${settingsSummary()}"
-            recorder?.trigger(kind, res.score, info, res.box)
+            // Lightning photos go to the brightest frame of the flash, so rank by sky brightness.
+            recorder?.trigger(kind, if (lightning) res.flash else res.score, info, res.box, frameUs)
             if (diagOn) saveDiagnostic(plane.buffer, plane.rowStride, image.width, image.height, res.box, info)
             val box = res.box?.let {
                 if (flip) RectF(1f - it[2], 1f - it[3], 1f - it[0], 1f - it[1])
@@ -521,6 +526,8 @@ class MainActivity : Activity(), CameraController.Listener, ClipRecorder.Listene
             }
             ui.post { overlay.showDetection(box) }
         }
+        // Keep ranking frames after the trigger: the flash usually peaks a frame or more later.
+        if (lightning && armed) recorder?.offerPeak(frameUs, res.flash)
     }
 
     override fun onCameraError(msg: String) {

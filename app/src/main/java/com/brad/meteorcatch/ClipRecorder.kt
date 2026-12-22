@@ -26,6 +26,11 @@ import java.util.concurrent.Executors
  * When [trigger] is called, it waits for the post-trigger seconds, then writes the buffered
  * packets (from just before the trigger to just after) to an MP4 in Movies/FlashCatch and
  * saves the brightest moment as a JPEG in Pictures/FlashCatch. Everything else is discarded.
+ *
+ * Times are camera frame timestamps. The analysis frames and the encoder get the same timestamp
+ * for the same capture, so a trigger names the exact video frame the detector saw. (Before this fix
+ * the trigger used the newest encoded frame instead, which lags the camera by up to half a second,
+ * so lightning photos could land on a dark frame before the flash.)
  */
 class ClipRecorder(
     private val ctx: Context,
@@ -54,7 +59,11 @@ class ClipRecorder(
         /** Photo made from RAW in Meteor mode; used instead of a frame from the video. */
         var photo: String? = null,
         /** Detection box at the best moment (0..1 of the camera frame). */
-        var box: FloatArray? = null
+        var box: FloatArray? = null,
+        /** Score of the first trigger frame, for the log. */
+        val trigScore: Float = bestScore,
+        /** The trigger's frame time could not be matched to the video, so the newest frame was used. */
+        val timingFallback: Boolean = false
     )
 
     private val thread = HandlerThread("encoder").apply { start() }
@@ -127,23 +136,51 @@ class ClipRecorder(
         codec.start()
     }
 
-    /** Called from any thread when the detector fires. Overlapping triggers extend one clip. */
-    fun trigger(kind: String, score: Float, info: String = "", box: FloatArray? = null) {
+    /**
+     * Called from any thread when the detector fires. Overlapping triggers extend one clip.
+     * [frameUs] is the camera timestamp (microseconds) of the frame that fired, or -1 if unknown.
+     */
+    fun trigger(kind: String, score: Float, info: String = "", box: FloatArray? = null, frameUs: Long = -1L) {
         handler.post {
             if (released) return@post
-            val now = lastPtsUs
+            val fallback = frameUs > 0 && !sameClock(frameUs)
+            val now = if (frameUs > 0 && !fallback) frameUs else lastPtsUs
             val p = pending
             if (p == null) {
                 pending = Pending(
                     kind, System.currentTimeMillis(), now,
                     startUs = now - preUs, endUs = now + postUs,
-                    bestUs = now, bestScore = score, info = info, box = box
+                    bestUs = now, bestScore = score, info = info, box = box,
+                    timingFallback = fallback
                 )
             } else {
                 p.endUs = maxOf(p.endUs, minOf(now + postUs, p.firstUs + MAX_CLIP_US))
                 if (score > p.bestScore) { p.bestScore = score; p.bestUs = now; p.info = info; p.box = box }
             }
         }
+    }
+
+    /**
+     * Lightning: offer every frame's flash brightness while a clip is being collected. The photo
+     * becomes the brightest frame between the trigger and the end of the clip, so it shows the
+     * peak of the flash rather than its first, dimmer moment. Any thread.
+     */
+    fun offerPeak(frameUs: Long, score: Float) {
+        handler.post {
+            val p = pending ?: return@post
+            if (p.kind != "lightning" || p.timingFallback) return@post
+            if (frameUs < p.firstUs || frameUs > p.endUs) return@post
+            if (score > p.bestScore) { p.bestScore = score; p.bestUs = frameUs }
+        }
+    }
+
+    /**
+     * True if a frame timestamp is on the same clock as the encoder's. The encoder lags the
+     * camera, so a real frame is at most a few seconds ahead of the newest encoded one.
+     */
+    private fun sameClock(frameUs: Long): Boolean {
+        if (lastPtsUs == 0L) return true
+        return frameUs in (lastPtsUs - 1_000_000L)..(lastPtsUs + 3_000_000L)
     }
 
     /** Drop the clip being collected (the detector decided it was a plane or satellite). */
@@ -267,6 +304,20 @@ class ClipRecorder(
         } catch (e: Exception) {
             Log.w(TAG, "best frame failed", e)
             null
+        }
+        // Say which clip frame became the photo, so the log shows whether it got the peak.
+        // Frame numbers count from 1, the way video tools number them.
+        if (pend.photo == null && photoUri != null && pend.kind != "manual") {
+            fun frameNo(us: Long): Int = clip.indexOfFirst { it.ptsUs >= us }.let { if (it < 0) clip.size else it + 1 }
+            val photoNo = frameNo(pend.bestUs)
+            val trigNo = frameNo(pend.firstUs)
+            pend.info += when {
+                pend.timingFallback -> " · photo frame $photoNo of ${clip.size} (timing fallback)"
+                pend.kind == "lightning" ->
+                    " · photo frame $photoNo of ${clip.size}, brightness ${"%.1f".format(pend.bestScore)}" +
+                        " (trigger frame $trigNo, ${"%.1f".format(pend.trigScore)})"
+                else -> " · photo frame $photoNo of ${clip.size} (trigger frame $trigNo)"
+            }
         }
 
         val event = EventLog.Event(
